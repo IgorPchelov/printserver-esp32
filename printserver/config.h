@@ -19,7 +19,37 @@
 // it, so anyone can tell which build a flashed box is running. Minor for
 // notable features, patch for small tweaks/fixes.
 #define FIRMWARE_NAME    "ESP Print Server"
-#define FIRMWARE_VERSION "2.4.9"     // 2.4.9: (a) REAPER REACHABLE: the
+#define FIRMWARE_VERSION "2.4.10"    // 2.4.10: THE socket-hang root found:
+                                    //      a raw slot was skipped WHOLE by
+                                    //      `if (!rawActive[i] || !rawClients[i])
+                                    //      continue;` - WiFiClient's operator
+                                    //      bool() is the CACHED _connected flag
+                                    //      and lwip flips it to false the moment
+                                    //      the peer sends FIN. Android prints
+                                    //      via JetDirect semantics: shutdown(WR)
+                                    //      after the last byte, socket kept
+                                    //      half-open for the server's close. From
+                                    //      that instant EVERY 2.4.6..2.4.9 build
+                                    //      skipped the slot entirely: no av>0
+                                    //      branch, no connected() branch, and
+                                    //      (2.4.9) not even the "unconditional"
+                                    //      reaper - it sat behind the SAME guard.
+                                    //      Field logs of both releases: "приём:
+                                    //      байт=484" repeating for minutes, no
+                                    //      finalize line, badge stuck on
+                                    //      "ПРИЁМ ДАННЫХ". The guard now only
+                                    //      RECORDS the death (rawDead[i]); ONE
+                                    //      reaper ends the slot - peer gone OR
+                                    //      30 s idle - with endJob(false):
+                                    //      FINALIZED, closed, printed. Progress
+                                    //      for PWG jobs now quotes the INPUT
+                                    //      position (PwgToPcl::inputFed()) - the
+                                    //      PCL output inflates ~6x over the
+                                    //      compressed raster and "1.0 МБ из
+                                    //      309 КБ (350%)" read as a bug while
+                                    //      the conversion was at 58% of the
+                                    //      input; "почему код по-разному
+                                    //      отрабатывает" answered in README #39.
                                     //      2.4.8 fix moved rawLastByte off
                                     //      available()>0 but left the
                                     //      timeout CHECK in the else-chain

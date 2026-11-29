@@ -68,6 +68,7 @@ public:
     phase = Phase::SYNC;
     fill = 0; syncVal = 0;
     pages = rowsOut = inRow = outRow = 0;
+    fedBytes = 0;
     lastErr = nullptr;
     outFailed = false;
     oHead = 0; oCount = 0;
@@ -87,6 +88,7 @@ public:
       if (!lastErr) lastErr = "output stalled";   // abort instead of
       return Feed::FAIL;               // hammering it for the rest of the job
     }
+    fedBytes++;                       // 2.4.10: INPUT progress (see fedBytes)
     switch (phase) {
       case Phase::SYNC:
         syncVal = (syncVal << 8) | b;
@@ -207,6 +209,12 @@ public:
 
   uint32_t pagesPrinted() const { return pages; }
   uint32_t rowsPrinted()  const { return rowsOut; }
+  // 2.4.10: INPUT bytes consumed since begin(). The engine's progress line
+  // ("напечатано A из Б") for PWG jobs reports THIS against the job file's
+  // size: the OUTPUT (PCL) legitimately exceeds the compressed raster ~6x,
+  // and a progress that quotes output bytes reads as "350% and slow" in the
+  // field - while the conversion is actually at 350/6 = 58% of the INPUT.
+  uint32_t inputFed()    const { return fedBytes; }
   const char* lastError() const { return lastErr ? lastErr : ""; }
 
 private:
@@ -226,6 +234,8 @@ private:
   uint32_t inRow = 0;        // PAGE rows emitted for current page (incl. repeats)
   uint32_t outRow = 0;       // rows emitted (incl. repeats)
   uint32_t pages = 0, rowsOut = 0;
+  // 2.4.10: input bytes fed since begin() - see inputFed() above.
+  uint32_t fedBytes = 0;
   const char* lastErr = nullptr;
   bool outFailed = false;    // the sink returned FAIL once
   bool pageOpen = false;     // a page started; its epilogue is still owed

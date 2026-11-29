@@ -69,12 +69,19 @@ int main() {
         "progress: finished job reads 100%");
   CHECK(printProgressText(0UL, 484UL) == "0 Б из 484 Б (0%)",
         "progress: start of a known-size job reads 0%");
-  // PWG->PCL inflation: printed may exceed the INPUT file size (the PCL
-  // output is several times the compressed raster) - the percent is
-  // honest, not an error: 1103776/171703 = 642%.
+  // 2.4.10: PWG jobs quote the INPUT position (PwgToPcl::inputFed()) as
+  // the numerator, so "из Б" never exceeds 100% in the field: the OUTPUT
+  // (PCL) inflates ~6x over the compressed raster, and the 2.4.9 field log
+  // read "1.0 МБ из 309 КБ (350%)" - a number that looked like a bug while
+  // the conversion was at 58% of the input. The formatter still keeps the
+  // honest percent for raw pass-through should the numerator legitimately
+  // exceed a wrong-size denominator - pinned here so a regression cannot
+  // hide behind rounding.
   String big = printProgressText(1103776UL, 171703UL);
   CHECK(big == "1.0 МБ из 167 КБ (642%)",
-        "progress: PWG-inflated output shows honest 642%");
+        "progress: honest percent kept when numerator exceeds total");
+  CHECK(printProgressText(180000UL, 309058UL) == "175 КБ из 301 КБ (58%)",
+        "progress: PWG job quoted on INPUT reads 58%, never 350%");
 
   // ---------- index status table: version as the first row ----------
   String st = indexStatusTable("готов", "Home IP=192.168.1.45 RSSI=-52dBm",

@@ -141,6 +141,14 @@ uint32_t printBytes = 0;
 // from the reader's File::size() so it stays correct even while the queue
 // directory mutates around it. 0 = unknown (engine idle).
 uint32_t engineJobBytes = 0;
+// 2.4.10: a raw slot's socket was closed by the PEER (FIN received /
+// _connected() false) while rawActive[] is still true. Set by the guard at
+// the top of the raw pump when a slot's WiFiClient turns false; consumed by
+// reapRawSlot() in the SAME loop() pass - the reaper no longer relies on
+// rawClients[i] staying true to run at all (see reapRawSlot for the whole
+// story: both 2.4.9 closures died behind the `if (!rawClients[i]) continue`
+// guard).
+bool rawDead[MAX_RAW_CLIENTS] = {false};
 // Bytes RECEIVED by the spool for the job currently being received (2.4.7).
 // While a Windows socket print drips its 168 KB over minutes, the badge and
 // the [dbg] line show THIS counter - "ПРИЁМ ДАННЫХ · 0 байт" made the user
@@ -569,8 +577,13 @@ void handleHttp(WiFiClient c) {
       // 2.4.8: the count is fmtBytes()-formatted - "515773 байт" was a hard
       // to read wall of digits; "503.7 КБ" reads at a glance and the one
       // decimal keeps the number visibly moving while receiving.
+      // 2.4.10: for a PWG job the badge quotes the INPUT position
+      // (pwg.inputFed()) - the PCL OUTPUT inflates ~6x over the compressed
+      // raster, and a badge that counts output bytes showed "1.0 МБ" for a
+      // 309 КБ job (the field report: "почему 350%?").
       unsigned long badgeBytes = engState == EngineState::RECEIVING ? recvBytes
-                                 : (unsigned long)printBytes;
+                                 : (pwgActive ? pwg.inputFed()
+                                              : (unsigned long)printBytes);
       char buf[96];
       snprintf(buf, sizeof(buf), "<span id=badge class='%s'>%s &middot; %s</span>", cls, txt,
                fmtBytes(badgeBytes).c_str());
@@ -581,8 +594,11 @@ void handleHttp(WiFiClient c) {
     // - see WebPages.h
     // 2.4.8: real mounted-filesystem size (LittleFS.totalBytes()), not the
     // compile-time partition guess - see the fsTotal setup note in setup()
+    // 2.4.10: for PWG jobs the progress is measured on the INPUT (fed bytes
+    // against the job file) - see the badge comment above.
     body += indexStatusTable(lptStatusName(lpt.status()), net.info(),
-                             queue.pendingCount(), printBytes,
+                             queue.pendingCount(),
+                             pwgActive ? pwg.inputFed() : printBytes,
                              queue.payloadBytes(), fsTotal, FIRMWARE_VERSION,
                              engineJobBytes);
     // print endpoints: one endpoint per row (was one long line the user
@@ -1438,12 +1454,29 @@ void loop() {
       logln("[raw] connect accepted (JetDirect 9100)");
       rawClients[slot] = nc; rawActive[slot] = true;
       rawSpooled[slot] = false;               // no spool file yet - see below
+      rawDead[slot] = false;                  // fresh socket
       rawLastByte[slot] = millis();
     }
   }
   for (int i = 0; i < MAX_RAW_CLIENTS; i++) {
-    if (!rawActive[i] || !rawClients[i]) continue;
-    int av = rawClients[i].available();
+    if (!rawActive[i]) continue;
+    // 2.4.10 THE fix. 2.4.6..2.4.9 all guarded this loop with
+    // `if (!rawActive[i] || !rawClients[i]) continue;` - and WiFiClient's
+    // operator bool() is the CACHED _connected flag, which the lwip event
+    // layer flips to false the moment the peer sends its FIN. Android
+    // (JetDirect semantics) does shutdown(WR) after the last byte and keeps
+    // the socket half-open for the server's close; from that instant the
+    // guard skipped EVERYTHING - the av>0 branch never ran, the
+    // connected()-branch never ran, and (2.4.9) even the unconditional
+    // reaper below it never ran, because it sat behind the same guard.
+    // Field logs of BOTH releases show exactly that: "приём: байт=484"
+    // repeating forever with not one finalize line. rawActive[] is OUR
+    // bookkeeping and stays true; only the SOCKET's cached flag died.
+    // So: remember the death instead of acting on the cached flag, and let
+    // ONE reaper (below) own every way a slot ends.
+    bool sockOk = rawClients[i];
+    if (!sockOk && !rawDead[i]) rawDead[i] = true;    // FIN/failure observed
+    int av = sockOk ? rawClients[i].available() : 0;
     if (av > 0) {
       // No canStore() poll here (it walks the FS): a mid-receive fill is
       // caught exactly by PrintQueue's sticky write-failure flag - writeByte
@@ -1502,74 +1535,49 @@ void loop() {
       // n <= 0 with available()>0: nothing actually arrived - see the
       // 2.4.8 comment above; rawLastByte stays stale so the reaper below
       // can fire and finalize/close a wordless-but-connected Windows peer.
-    } else if (!rawClients[i].connected()) {
-      // a probe (never spooled) closes here with zero trace; a spooled
-      // client finishing its transfer finalizes the job
-      if (rawSpooled[i]) {
-        bool stored = queue.endJob(i, false);
-        logf("[raw] slot %d: peer closed - job %s\n", i,
-                      stored ? "finalized (queued for printing)" :
-                               "discarded (empty/failed writes)");
-      }
-      rawClients[i].stop();
-      rawActive[i] = false;
-      // leave RECEIVING only (never clobber PRINTING - decoder-restart bug,
-      // see the first-byte comment above)
-      if (engState == EngineState::RECEIVING) {
-        engState = EngineState::IDLE;
-        display.setState(uiFor(engState));
-      }
     }
-    // 2.4.9 REAPER REACHABLE fix: the idle check must be evaluated on EVERY
-    // pass, INDEPENDENTLY of the branch chain above. The 2.4.6..2.4.8 shape
-    // hung it on the final "else" of available()/connected() - a Windows
-    // sender whose TCP stack keeps reporting available()>0 while read()
-    // returns nothing (readable-but-empty, socket held open - JetDirect
-    // close semantics) selected the av>0 branch forever, the timeout test
-    // was NEVER reached, and the field log showed "приём: байт=484"
-    // repeating for minutes with no FINALIZED line and the OLED stuck on
-    // "Загрузка данных". Moving the check out of the chain: the reaper now
-    // fires even while the phantom-readable state lasts.
-    if (rawActive[i] && rawClients[i] &&
-        millis() - rawLastByte[i] > RAW_IDLE_TIMEOUT_MS) {
-      // connected() still true but not a REAL byte in RAW_IDLE_TIMEOUT_MS.
-      // Two different peers end up here, and 2.4.5 mixed them up:
-      //   * a FINISHED SENDER: Windows/CUPS print paths keep the 9100 socket
-      //     OPEN after the last byte and wait for the SERVER to close first
-      //     (JetDirect close semantics). The data on disk is COMPLETE: the
-      //     job must be FINALIZED (endJob(cancel=false)) and printed. 2.4.5
-      //     called endJob(i, true) here - it CANCELLED every such job. Field
-      //     symptom: socket print from a PC, "Загрузка данных" on the OLED,
-      //     then q=0 / "Печатано байт" 0 / flash usage back to the ~16 KiB
-      //     floor after the timeout (or a reboot) - the job silently died.
-      //   * a DEAD SENDER (crashed mid-send / half-open TCP): the spooled
-      //     data is INCOMPLETE - discard it. But bytes > 0 with a peer that
-      //     is still connected() cannot be told apart from the finished
-      //     sender case at this point; the risk balance favours finalizing:
-      //     a half page is exactly what the sender already knowingly lost,
-      //     while cancelling kills EVERY Windows print. A disconnected()
-      //     peer that sent something is finalized by the branch above
-      //     anyway - the ghost window here only fires while connected().
-      // Distinguish what CAN be distinguished: an idle connection that
-      // never spooled a byte is a probe/ghost - drop with no trace.
+    // ---- ONE reaper for every way a raw slot ends (2.4.10) ----
+    // Before 2.4.10 there were two finalize sites - a "!connected() branch"
+    // and an idle-timeout branch - and BOTH were unreachable for an
+    // Android/Windows JetDirect peer: the peer half-closes (shutdown(WR),
+    // FIN) after the last byte, the lwip event layer flips WiFiClient's
+    // CACHED _connected to false, and the `if (!rawClients[i]) continue`
+    // guard above skipped the whole body: no finalize, no close, no idle
+    // check - the slot just leaked with the job spooled, the badge stuck
+    // on "ПРИЁМ ДАННЫХ" and Android's "Загрузка данных" forever (field logs
+    // 2.4.6..2.4.9, "приём: байт=484" repeating for minutes).
+    // Now the guard only RECORDS the death (rawDead[i]); the slot stays in
+    // rawActive[] and THIS block ends it, in one of two honest ways:
+    //   * peer gone (rawDead) or silent past RAW_IDLE_TIMEOUT_MS with the
+    //     socket still cached-alive: the transfer is OVER. Windows/CUPS
+    //     keep the 9100 socket open waiting for the SERVER to close first
+    //     (JetDirect close semantics), so the data on disk is complete:
+    //     FINALIZE (endJob(cancel=false)) - cancelling here killed every
+    //     Windows print in 2.4.5.
+    //   * nothing ever spooled: a probe/ghost connection - drop silently.
+    // The finalized count goes into the line: the byte size was only
+    // guessable from the flash row before 2.4.9.
+    bool peerGone = rawDead[i] ||
+                    (rawClients[i] ? !rawClients[i].connected() : true);
+    bool timedOut = millis() - rawLastByte[i] > RAW_IDLE_TIMEOUT_MS;
+    if (peerGone || timedOut) {
       if (rawSpooled[i]) {
-        // finalize (2.4.6): see the comment above - the data on disk is
-        // complete; cancelling here killed every Windows socket print.
-        // 2.4.9: the stored byte count goes INTO the line - the first
-        // field log of a raw job arriving and vanishing carried no number
-        // at all, and the job size was only guessable from the flash row.
         bool stored = queue.endJob(i, false);
-        logf("[raw] slot %d: idle %lus - job FINALIZED%s (%s)\n", i,
-                      (unsigned long)RAW_IDLE_TIMEOUT_MS / 1000,
-                      stored ? " (Windows-style sender, queued for printing)" :
-                               " (empty/failed writes, discarded)",
+        logf("[raw] slot %d: %s - job %s (%s)\n", i,
+                      peerGone ? "peer gone (FIN/half-closed, JetDirect)"
+                                : "idle timeout",
+                      stored ? "FINALIZED (queued for printing)"
+                             : "discarded (empty/failed writes)",
                       fmtBytes((unsigned long)recvBytes).c_str());
       } else {
-        logf("[raw] slot %d: idle %lus, no data - dropping connection\n", i,
-                      (unsigned long)RAW_IDLE_TIMEOUT_MS / 1000);
+        logf("[raw] slot %d: %s, no data - dropping connection\n", i,
+                      peerGone ? "peer gone" : "idle timeout");
       }
       rawClients[i].stop();
       rawActive[i] = false;
+      rawDead[i] = false;
+      // leave RECEIVING only (never clobber PRINTING - decoder-restart bug,
+      // see the first-byte comment above)
       if (engState == EngineState::RECEIVING) {
         engState = EngineState::IDLE;
         display.setState(uiFor(engState));
@@ -1610,10 +1618,16 @@ void loop() {
       // 2.4.9: "A из Б (N%)" in the serial pulse too - a bare byte count
       // answers neither "how much is left" nor "how long"; the denominator
       // is the job file's size (engineJobBytes).
+      // 2.4.10: for PWG jobs the numerator is the INPUT position
+      // (pwg.inputFed()) - the OUTPUT count inflates ~6x over the
+      // compressed raster and read as "350% and slow" in the field, while
+      // the conversion was in fact at 350/6 = 58% of the input. Raw
+      // pass-through jobs keep quoting LPT bytes (printBytes).
+      unsigned long done = pwgActive ? pwg.inputFed() : printBytes;
       logf("[dbg] печать: %s из %s (%u%%) | q=%d | heap=%u\n",
-                    fmtBytes((unsigned long)printBytes).c_str(),
+                    fmtBytes(done).c_str(),
                     engineJobBytes ? fmtBytes((unsigned long)engineJobBytes).c_str() : "?",
-                    engineJobBytes ? (unsigned)(printBytes * 100UL / engineJobBytes) : 0U,
+                    engineJobBytes ? (unsigned)(done * 100UL / engineJobBytes) : 0U,
                     queue.pendingCount(), (unsigned)ESP.getFreeHeap());
     }
   } else if (engState == EngineState::RECEIVING) {
