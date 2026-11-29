@@ -55,16 +55,40 @@ int main() {
   CHECK(fmtBytes((10UL * 1024UL * 1024UL) + 512UL * 1024UL) == "10.5 МБ",
         "fmtBytes: 10.5 MiB one decimal");
 
+  // ---------- print progress "A из Б (N%)" (2.4.9, user request) ----------
+  // The old "Печатано байт" row showed a bare counter the user could not
+  // map to anything ("непонятно, что это поле выводит"). Now: total known ->
+  // "A из Б (N%)"; total unknown (0) -> bytes only, no percent.
+  CHECK(printProgressText(0UL, 0UL) == "0 Б",
+        "progress: no total -> plain bytes, no percent");
+  CHECK(printProgressText(120000UL, 0UL) == "117 КБ",
+        "progress: unknown total keeps plain bytes");
+  CHECK(printProgressText(350000UL, 1000000UL) == "341 КБ из 976 КБ (35%)",
+        "progress: 350k of 1 MB -> '341 КБ из 976 КБ (35%)'");
+  CHECK(printProgressText(484UL, 484UL) == "484 Б из 484 Б (100%)",
+        "progress: finished job reads 100%");
+  CHECK(printProgressText(0UL, 484UL) == "0 Б из 484 Б (0%)",
+        "progress: start of a known-size job reads 0%");
+  // PWG->PCL inflation: printed may exceed the INPUT file size (the PCL
+  // output is several times the compressed raster) - the percent is
+  // honest, not an error: 1103776/171703 = 642%.
+  String big = printProgressText(1103776UL, 171703UL);
+  CHECK(big == "1.0 МБ из 167 КБ (642%)",
+        "progress: PWG-inflated output shows honest 642%");
+
   // ---------- index status table: version as the first row ----------
   String st = indexStatusTable("готов", "Home IP=192.168.1.45 RSSI=-52dBm",
-                               7, 123456UL, 789UL, 8257536UL, "9.9.9");
+                               7, 123456UL, 789UL, 8257536UL, "9.9.9",
+                               171703UL);
   CHECK(rowCount(st) == 6, "status: 6 rows (version + 5 status lines)");
   CHECK(insideRow(st, "9.9.9", 0), "status: version value in row 1");
   CHECK(insideRow(st, "Версия прошивки", 0), "status: row 1 labeled 'Версия прошивки'");
   CHECK(insideRow(st, "готов", 1), "status: printer state in row 2");
   CHECK(insideRow(st, "RSSI=-52dBm", 2), "status: network info in row 3");
   CHECK(insideRow(st, ">7<", 3), "status: pending jobs count in row 4");
-  CHECK(insideRow(st, "120 КБ", 4), "status: printed bytes fmtBytes'd in row 5");
+  // printed=123456 of total=171703: 123456/171703 = 71% -> "120 КБ из 167 КБ (71%)"
+  CHECK(insideRow(st, "120 КБ из 167 КБ (71%)", 4),
+        "status: row 5 shows 'A из Б (N%)' progress (2.4.9)");
   CHECK(insideRow(st, "789 Б", 5), "status: spool payload value in row 6");
   CHECK(insideRow(st, "Спул", 5),
         "status: row 6 labeled 'Спул (задания во флэше)'");
@@ -72,14 +96,17 @@ int main() {
         "status: capacity hint is the REAL mounted size (2.4.8)");
   CHECK(insideRow(st, "текущее задание", 4),
         "status: printed-bytes row hints it counts the current job");
+  CHECK(insideRow(st, "Напечатано", 4),
+        "status: row 5 labeled 'Напечатано' (was the cryptic 'Печатано байт')");
   CHECK(st.indexOf("9.9.9") < st.indexOf("готов"), "status: version row above state row");
-  CHECK(indexStatusTable("готов", "net", 0, 0, 0, 8257536UL, FIRMWARE_VERSION)
+  CHECK(indexStatusTable("готов", "net", 0, 0, 0, 8257536UL, FIRMWARE_VERSION, 0UL)
           .indexOf(FIRMWARE_VERSION) > 0,
         "status: builder renders the live FIRMWARE_VERSION");
   // 2.4.7: payload 0 -> the spool row is HIDDEN (idle box shows no usage
   // numbers at all - "16384 Б занято из 8064 КБ" on an empty box confused
   // the user)
-  String idle = indexStatusTable("готов", "net", 0, 0, 0UL, 8257536UL, FIRMWARE_VERSION);
+  String idle = indexStatusTable("готов", "net", 0, 0, 0UL, 8257536UL,
+                                 FIRMWARE_VERSION, 0UL);
   CHECK(rowCount(idle) == 5, "status: idle box - spool row hidden at payload 0");
   CHECK(idle.indexOf("Спул") < 0, "status: no 'Спул' text when payload is 0");
 

@@ -35,10 +35,15 @@ inline String fmtBytes(unsigned long b) {
 // Versioning convention (user request): EVERY change to the firmware bumps
 // FIRMWARE_VERSION in config.h (minor for notable features, patch for small
 // tweaks/fixes) - that is what makes this row able to tell builds apart.
-// Row wording (2.4.8, user request "в байтах цифры очень длинные"):
-//   - "Печатано байт" = bytes of the CURRENT job fed to LPT so far
-//     (resets at every job boundary; grows while a page prints), now
-//     formatted Б / КБ / МБ via fmtBytes()
+// Row wording (2.4.9, user request "непонятно, что это поле выводит"):
+//   - "Напечатано" = "A из Б (N%)" where A = bytes of the CURRENT job fed
+//     to LPT so far and Б = the job file's size (engineJobBytes, reset at
+//     every job boundary). The old bare counter could not be mapped to
+//     anything - no denominator, no expected total, no ETA. Percent shown
+//     only when Б > 0 (a raw pass-through with unknown size shows just
+//     "A"; PWG-conversion jobs inflate the total: the PCL output can
+//     exceed the input several times over, so A can legitimately pass Б).
+//     Values are fmtBytes()-formatted.
 //   - "Спул" = PAYLOAD bytes: spooled job files in /q, hidden at 0 on an
 //     idle box. While RECEIVING it grows live (the Windows drip becomes
 //     visible here too). The capacity hint next to it is the REAL
@@ -47,10 +52,23 @@ inline String fmtBytes(unsigned long b) {
 //     "из 8064 КБ" label asked "why not 16384?" - the partition label
 //     already says 8 МБ for the storage slice, and the hint now states
 //     the actual mounted size, checked at boot (see printserver.ino).
+inline String printProgressText(unsigned long printed, unsigned long total) {
+  // "напечатано A из Б (N%)" - the user-requested wording for the row that
+  // used to be a bare "Печатано байт" counter. Kept as a separate helper so
+  // the host test can pin the exact shape (percent only with a known total,
+  // fmtBytes units, the parenthesised percentage).
+  if (total == 0) return fmtBytes(printed);          // unknown total: bytes only
+  unsigned pct = (unsigned)((printed * 100UL) / total);
+  if (pct > 999) pct = 999;                         // PWG->PCL inflation cap
+  String s = fmtBytes(printed) + " из " + fmtBytes(total) + " (";
+  s += String((int)pct) + "%)";
+  return s;
+}
+
 inline String indexStatusTable(const char* status, const String& netInfo,
                                int pending, unsigned long printed,
                                unsigned long payload, size_t fsTotal,
-                               const char* version) {
+                               const char* version, unsigned long jobTotal) {
   String flashRow = payload > 0
     ? String("</td></tr><tr><th>Спул (задания во флэше)</th><td>") + fmtBytes(payload)
         + String(" <span class=hint>из ") + fmtBytes((unsigned long)fsTotal) + "</span>"
@@ -60,7 +78,7 @@ inline String indexStatusTable(const char* status, const String& netInfo,
        + "</td></tr><tr><th>Состояние</th><td>" + status
        + "</td></tr><tr><th>Сеть</th><td>" + netInfo
        + "</td></tr><tr><th>Заданий в очереди</th><td>" + String(pending)
-       + "</td></tr><tr><th>Печатано байт</th><td>" + fmtBytes(printed)
+       + "</td></tr><tr><th>Напечатано</th><td>" + printProgressText(printed, jobTotal)
        + " <span class=hint>(текущее задание)</span>"
        + flashRow + "</td></tr></table>";
 }

@@ -47,6 +47,9 @@ public:
   // would reprint garbage.
   void pushback();                           // repeat the last read byte
   uint32_t currentJobId()  const { return curId; }
+  // File size of the job being read (2.4.9): the denominator of the
+  // "напечатано A из Б (N%)" progress. 0 while no reader is open.
+  size_t  currentJobSize() const { return reader ? (size_t)reader.size() : 0; }
   bool currentJobIsPwg()   const { return curIsPwg; }   // true = needs PWG->PCL conversion
   void dropCurrent();                         // delete job being read (error path)
   // Cancel-Job support: remove a WAITING job by spool id. Mid-print jobs

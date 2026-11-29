@@ -77,6 +77,14 @@ void logf(const char* fmt, ...) {
   va_end(ap);
   if (n < 0) return;
   if (n > (int)sizeof(line) - 1) n = (int)sizeof(line) - 1;
+  // 2.4.9: strip ONE trailing '\n' before Serial/append. Every logf() call
+  // site carries "\n" at the end of its format string (println habit), while
+  // LogRing::append() adds its own '\n' per line - the ring stored "\n\n"
+  // and the web "Журнал" showed every line followed by a BLANK line
+  // (the user's 2.4.9 report: "почему лог выводится через строчку, то
+  // пустая, то с данными"). Serial keeps its newline from println().
+  if (n > 0 && line[n - 1] == '\n') n--;
+  line[n] = 0;
   Serial.println(line);
   logRing.append(line, (size_t)n);
 }
@@ -108,6 +116,9 @@ bool rawSpooled[MAX_RAW_CLIENTS] = {false};
 // reaped below - without this, four such ghosts wedge every slot and the
 // box stops accepting jobs until rebooted.
 uint32_t rawLastByte[MAX_RAW_CLIENTS] = {0};
+// 2.4.9: last byte count the [raw] "приято N" announce line was printed at
+// (per slot). Reset when a slot starts spooling - see the first-byte branch.
+uint32_t rawAnnounced[MAX_RAW_CLIENTS] = {0};
 
 // ---------------- HTTP (status + wifi setup) ----------------
 WiFiServer httpServer(HTTP_PORT);
@@ -123,6 +134,13 @@ UiState uiFor(EngineState e);             // explicit prototype: the .ino
                                          // generated one before this enum
                                          // (see the log-ring note above)
 uint32_t printBytes = 0;
+// Size of the file the engine is printing NOW (2.4.9). The "Печатано байт"
+// row showed a bare counter the user could not map to anything ("странное
+// поле, которое непонятно что и зачем выводит"); the row now reads
+// "напечатано A из Б (N%)" - Б is THIS size, captured at the job boundary
+// from the reader's File::size() so it stays correct even while the queue
+// directory mutates around it. 0 = unknown (engine idle).
+uint32_t engineJobBytes = 0;
 // Bytes RECEIVED by the spool for the job currently being received (2.4.7).
 // While a Windows socket print drips its 168 KB over minutes, the badge and
 // the [dbg] line show THIS counter - "ПРИЁМ ДАННЫХ · 0 байт" made the user
@@ -271,6 +289,11 @@ void engineSwitchJob() {
   // session's earlier jobs). Reset at the job boundary: the number the
   // panel shows always describes the print in progress / just finished.
   printBytes = 0;
+  // 2.4.9 "A из Б (N%)": the job's file size, captured once at the
+  // boundary. PrintQueue owns the reader; expose the size through a new
+  // currentJobSize() so the panel can compute the percentage without
+  // walking the directory behind the queue's back.
+  engineJobBytes = (uint32_t)queue.currentJobSize();
   queue.markJobState(engineJobId, 5);   // processing: engine feeds this job now
   if (queue.currentJobIsPwg()) {
     pwg.begin(pwgOut, nullptr);    // fresh decoder state for the new job
@@ -560,7 +583,8 @@ void handleHttp(WiFiClient c) {
     // compile-time partition guess - see the fsTotal setup note in setup()
     body += indexStatusTable(lptStatusName(lpt.status()), net.info(),
                              queue.pendingCount(), printBytes,
-                             queue.payloadBytes(), fsTotal, FIRMWARE_VERSION);
+                             queue.payloadBytes(), fsTotal, FIRMWARE_VERSION,
+                             engineJobBytes);
     // print endpoints: one endpoint per row (was one long line the user
     // found hard to read) - see WebPages.h
     body += printEndpointsTable(net.ip());
@@ -571,14 +595,40 @@ void handleHttp(WiFiClient c) {
     // narrow screens it stays out of the way (a <details> does both jobs
     // with zero JS state). Serializing the whole ring per poll is cheap
     // here (4 KB) and keeps the JS dumb.
+    // 2.4.9 buttons (user request): "Сохранить журнал" fetches /log and
+    // hands it to the browser as a DOWNLOADED .txt (Blob + a temporary
+    // object URL - a click on a plain /log link would navigate away from
+    // the panel and many mobile browsers render it inline instead); the
+    // file is named printserver-log-<ip>.txt. "Перезагрузить ESP" POSTs
+    // /reboot (see below) after a confirm(); the endpoint refuses while
+    // a job prints - the response text explains that, so the alert reads
+    // honest rather than "nothing happened".
     body += "<h2 style='font-size:1.1em'>Журнал</h2>"
+            "<button id=savelog>Сохранить журнал</button> "
+            "<button id=reboot>Перезагрузить ESP</button> "
+            "<span id=rbmsg class=hint></span>"
             "<details open><summary class=hint>последние события прошивки</summary>"
             "<pre id=log style='background:#f5f5f5;padding:.5em;overflow-x:auto;"
             "font-size:.85em;white-space:pre-wrap'>загрузка...</pre></details>"
             "<script>function lp(){fetch('/log').then(r=>r.text()).then(t=>{"
             "document.getElementById('log').textContent=t;"
             "setTimeout(lp,2000);}).catch(()=>setTimeout(lp,5000));}"
-            "lp();</script>";
+            "lp();"
+            "document.getElementById('savelog').onclick=function(){"
+            "fetch('/log').then(r=>r.text()).then(t=>{"
+            "var b=new Blob([t],{type:'text/plain'});"
+            "var a=document.createElement('a');"
+            "a.href=URL.createObjectURL(b);"
+            "a.download='printserver-log.txt';"
+            "document.body.appendChild(a);a.click();"
+            "setTimeout(function(){URL.revokeObjectURL(a.href);a.remove();},2000);"
+            "}).catch(()=>{});};"
+            "document.getElementById('reboot').onclick=function(){"
+            "if(!confirm('Перезагрузить принт-сервер? Неисполненное задание будет удалено.'))return;"
+            "var m=document.getElementById('rbmsg');m.textContent='...';"
+            "fetch('/reboot',{method:'POST'}).then(r=>r.text().then(t=>{"
+            "m.textContent=r.ok?'Перезагрузка...':t;})).catch(()=>{m.textContent='сбой сети';});};"
+            "</script>";
     body += "<p><a href='/wifi'>Настройка WiFi</a> &middot; "
             "<a href='/update'>Обновление прошивки</a></p>"
             // live progress (2.4.4): the user REFRESHED the page manually to
@@ -604,6 +654,27 @@ void handleHttp(WiFiClient c) {
     if (n && n == sizeof(tmp) - 1 && (start = strchr(tmp, '\n')) != nullptr) start++;
     else start = tmp;
     httpSend(c, "text/plain; charset=utf-8", String(start));
+  } else if (method == "POST" && path == "/reboot") {
+    // 2.4.9 (user request): a "Перезагрузить ESP" button on the panel.
+    // Refused while printing or with jobs queued (mirrors the /update gate):
+    // a reboot mid-page kills the in-flight job - LPT has no resume - and
+    // the reboot policy purges every spooled job anyway, so a queued job
+    // would be printed half-way then silently deleted. The 503 body says
+    // exactly that; on success the response goes out FIRST, the box waits
+    // 1 s (TCP flush) and then ESP.restart() - the browser's fetch
+    // resolves before the socket dies, so the UI shows "Перезагрузка..."
+    // instead of a network error.
+    if (engState != EngineState::IDLE || queue.pendingCount() > 0) {
+      httpSendCode(c, 503, "Service Unavailable", "text/plain; charset=utf-8",
+                   String("Нельзя перезагрузить: идёт печать или очередь не пуста"
+                          " (задания при перезагрузке удаляются)."));
+    } else {
+      logln("[web] reboot requested from the panel");
+      httpSend(c, "text/plain; charset=utf-8",
+               "OK. Перезагрузка...");
+      delay(1000);                    // let the response reach the browser
+      ESP.restart();
+    }
   } else if (method == "GET" && path == "/wifi") {
     // Wi-Fi setup page: scanned network list (click to pick) AND manual
     // SSID/password entry - both ways, per user request.
@@ -1400,6 +1471,7 @@ void loop() {
           continue;
         }
         rawSpooled[i] = true;
+        rawAnnounced[i] = 0;    // fresh announce bookkeeping for THIS job
         recvBytes = 0;               // fresh progress counter for THIS job (2.4.7)
         // RECEIVING only from IDLE. Overwriting PRINTING here would pause the
         // in-flight job, and the later IDLE->PRINTING transition restarts the
@@ -1416,6 +1488,16 @@ void loop() {
         rawLastByte[i] = millis();         // a REAL byte: re-arm the reaper
         recvBytes += (uint32_t)n;    // badge/[dbg] progress while receiving
         for (int k = 0; k < n; k++) queue.writeByte(i, buf[k]);
+        // 2.4.9: a raw job arriving byte-by-byte left NO trace until the
+        // finalize line (the [dbg] приём pulse is 2 s-cadenced). Announce
+        // the first byte and then every full 16 KiB - the log now tells
+        // the same story IPP's "[ipp] Print-Job: N B stored" does, and the
+        // user can see the Windows drip is actually MOVING.
+        if (!rawAnnounced[i] || recvBytes - rawAnnounced[i] >= 16UL * 1024UL) {
+          logf("[raw] slot %d: приято %s\n", i,
+                        fmtBytes((unsigned long)recvBytes).c_str());
+          rawAnnounced[i] = recvBytes;
+        }
       }
       // n <= 0 with available()>0: nothing actually arrived - see the
       // 2.4.8 comment above; rawLastByte stays stale so the reaper below
@@ -1437,9 +1519,21 @@ void loop() {
         engState = EngineState::IDLE;
         display.setState(uiFor(engState));
       }
-    } else if (millis() - rawLastByte[i] > RAW_IDLE_TIMEOUT_MS) {
-      // connected() still true but not a byte in RAW_IDLE_TIMEOUT_MS. Two
-      // different peers end up here, and 2.4.5 mixed them up:
+    }
+    // 2.4.9 REAPER REACHABLE fix: the idle check must be evaluated on EVERY
+    // pass, INDEPENDENTLY of the branch chain above. The 2.4.6..2.4.8 shape
+    // hung it on the final "else" of available()/connected() - a Windows
+    // sender whose TCP stack keeps reporting available()>0 while read()
+    // returns nothing (readable-but-empty, socket held open - JetDirect
+    // close semantics) selected the av>0 branch forever, the timeout test
+    // was NEVER reached, and the field log showed "приём: байт=484"
+    // repeating for minutes with no FINALIZED line and the OLED stuck on
+    // "Загрузка данных". Moving the check out of the chain: the reaper now
+    // fires even while the phantom-readable state lasts.
+    if (rawActive[i] && rawClients[i] &&
+        millis() - rawLastByte[i] > RAW_IDLE_TIMEOUT_MS) {
+      // connected() still true but not a REAL byte in RAW_IDLE_TIMEOUT_MS.
+      // Two different peers end up here, and 2.4.5 mixed them up:
       //   * a FINISHED SENDER: Windows/CUPS print paths keep the 9100 socket
       //     OPEN after the last byte and wait for the SERVER to close first
       //     (JetDirect close semantics). The data on disk is COMPLETE: the
@@ -1461,11 +1555,15 @@ void loop() {
       if (rawSpooled[i]) {
         // finalize (2.4.6): see the comment above - the data on disk is
         // complete; cancelling here killed every Windows socket print.
+        // 2.4.9: the stored byte count goes INTO the line - the first
+        // field log of a raw job arriving and vanishing carried no number
+        // at all, and the job size was only guessable from the flash row.
         bool stored = queue.endJob(i, false);
-        logf("[raw] slot %d: idle %lus - job FINALIZED%s\n", i,
+        logf("[raw] slot %d: idle %lus - job FINALIZED%s (%s)\n", i,
                       (unsigned long)RAW_IDLE_TIMEOUT_MS / 1000,
                       stored ? " (Windows-style sender, queued for printing)" :
-                               " (empty/failed writes, discarded)");
+                               " (empty/failed writes, discarded)",
+                      fmtBytes((unsigned long)recvBytes).c_str());
       } else {
         logf("[raw] slot %d: idle %lus, no data - dropping connection\n", i,
                       (unsigned long)RAW_IDLE_TIMEOUT_MS / 1000);
@@ -1509,9 +1607,14 @@ void loop() {
     // answers "is it printing or hung?" at a glance
     if (millis() - lastDbgPrint > 2000) {
       lastDbgPrint = millis();
-      logf("[dbg] печать: байт=%lu | q=%d | heap=%u\n",
-                    (unsigned long)printBytes, queue.pendingCount(),
-                    (unsigned)ESP.getFreeHeap());
+      // 2.4.9: "A из Б (N%)" in the serial pulse too - a bare byte count
+      // answers neither "how much is left" nor "how long"; the denominator
+      // is the job file's size (engineJobBytes).
+      logf("[dbg] печать: %s из %s (%u%%) | q=%d | heap=%u\n",
+                    fmtBytes((unsigned long)printBytes).c_str(),
+                    engineJobBytes ? fmtBytes((unsigned long)engineJobBytes).c_str() : "?",
+                    engineJobBytes ? (unsigned)(printBytes * 100UL / engineJobBytes) : 0U,
+                    queue.pendingCount(), (unsigned)ESP.getFreeHeap());
     }
   } else if (engState == EngineState::RECEIVING) {
     // 2 s receive pulse too (2.4.7): a Windows socket print drips over

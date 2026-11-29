@@ -19,79 +19,39 @@
 // it, so anyone can tell which build a flashed box is running. Minor for
 // notable features, patch for small tweaks/fixes.
 #define FIRMWARE_NAME    "ESP Print Server"
-#define FIRMWARE_VERSION "2.4.8"     // 2.4.8: RAW IDLE-REAPER FIX + WEB LOG +
-                                    //      READABLE NUMBERS. (a) The 2.4.6+
-                                    //      reaper could NEVER fire on a
-                                    //      Windows socket sender that holds
-                                    //      the 9100 connection open after
-                                    //      its last byte: rawLastByte was
-                                    //      bumped on available()>0 alone, so
-                                    //      a stack that keeps reporting
-                                    //      readable-but-empty kept the slot
-                                    //      "fresh" forever - field log: 484 Б
-                                    //      badge + "Загрузка данных" for 5+
-                                    //      minutes, no FINALIZED line, no
-                                    //      close. Now the timestamp moves
-                                    //      only when read() actually yields
-                                    //      bytes; the 30 s reaper then
-                                    //      finalizes the job and closes the
-                                    //      socket (JetDirect semantics).
-                                    //      (b) WEB LOG (user request
-                                    //      "сложно ли вывести отладку в веб?"):
-                                    //      every log line lands in a 4 KB RAM
-                                    //      ring (LogRing.h) served at /log and
-                                    //      shown live in a new "Журнал" section
-                                    //      on the index page (2 s polling) -
-                                    //      testing without a serial monitor
-                                    //      stopped being blind. (c) READABLE
-                                    //      NUMBERS (user request): byte
-                                    //      counts everywhere are fmtBytes()
-                                    //      formatted - "515773 байт" ->
-                                    //      "503.7 КБ" (one decimal below
-                                    //      100 КБ so a slow receive still
-                                    //      visibly moves; whole units above);
-                                    //      [dbg] приём shows the spool
-                                    //      PAYLOAD (payloadBytes, now also
-                                    //      summing open .tmp writers) not
-                                    //      the 16 KiB littlefs block floor;
-                                    //      the "из N КБ" hint is the REAL
-                                    //      mounted size (LittleFS.totalBytes()
-                                    //      at boot: 8064 КБ of the 16 МБ chip -
-                                    //      8 МБ are the two OTA app slots, so
-                                    //      "8064, а не 16384" is correct and
-                                    //      now stated as a checked fact in a
-                                    //      boot line). (d) SPEED: the quiet-
-                                    //      port fast gap is 20 us (~50 KB/s,
-                                    //      was 60 us/~16 KB/s - the 1.1 MB
-                                    //      PWG->PCL job took minutes; the
-                                    //      delay(1) per loop pass is also
-                                    //      skipped while PRINTING/RECEIVING -
-                                    //      the tick taxed every socket read
-                                    //      and engine slice). (e) PWG->PCL
-                                    //      expansion explained: 171 KB PWG in
-                                    //      -> ~1.1 MB PCL out is NORMAL (raster
-                                    //      decompression), not "медленно";
-                                    //      README item 37 documents it.
-                                    // 2.4.7: QUIET-PORT FAST PATH - the
-                                    //      user's emulator (only 3.3 V on
-                                    //      SELECT: no BUSY, no ACK) paid a
-                                    //      ~1 ms acceptance wait per byte:
-                                    //      an IPP page crawled at ~450 B/s
-                                    //      (~7 min for the 193 KB Android
-                                    //      job in the field log) and read
-                                    //      exactly like a hang; the user
-                                    //      rebooted mid-print. writeByte
-                                    //      Budget() now tracks consecutive
-                                    //      bytes with ZERO handshake
-                                    //      reaction; after LPT_QUIET_STREAK
-                                    //      (8) the port is CONFIRMED
-                                    //      passive and strobes bytes
-                                    //      back-to-back (60 us cycle =
-                                    //      ~16 KB/s, 30x faster); any BUSY
-                                    //      edge / ACK pulse resets the
-                                    //      streak and restores the full
-                                    //      IEEE 1284 contract - a real
-                                    //      printer never trips it.
+#define FIRMWARE_VERSION "2.4.9"     // 2.4.9: (a) REAPER REACHABLE: the
+                                    //      2.4.8 fix moved rawLastByte off
+                                    //      available()>0 but left the
+                                    //      timeout CHECK in the else-chain
+                                    // AFTER the av>0 branch - a Windows
+                                    // stack that keeps available()>0
+                                    // forever (readable-but-empty, socket
+                                    // held open, JetDirect close semantics)
+                                    // starved the reaper of ANY evaluation:
+                                    // the field log showed "приём: байт=484"
+                                    // repeating for minutes with no
+                                    // FINALIZED line. The idle check now
+                                    // runs on EVERY pass regardless of
+                                    // available(). (b) Panel buttons
+                                    // (user request): "Сохранить журнал"
+                                    // downloads the log as a .txt file,
+                                    // "Перезагрузить ESP" hits POST /reboot
+                                    // (refused while printing). (c) Print
+                                    // progress "напечатано A из Б (N%)"
+                                    // replaces the cryptic printed-bytes row
+                                    // (user request). (d) RAW job story:
+                                    // spool lines [raw] now show byte
+                                    // counts - a socket job that arrived
+                                    //      2.4.8 (kept): the reaper timestamp
+                                    //      moves only on bytes read() actually
+                                    //      returned; the web log ring (LogRing.h,
+                                    //      /log, "Журнал" section); fmtBytes()
+                                    //      units; the payload/spool row; the 20 us
+                                    //      quiet-port gap; delay(1) skipped while
+                                    //      PRINTING/RECEIVING.
+                                    // 2.4.7 (kept): QUIET-PORT FAST PATH
+                                    //      (LPT_QUIET_STREAK = 8, any BUSY
+                                    //      edge restores IEEE 1284) and
                                     //      RECEIVE VISIBILITY: while
                                     //      RECEIVING the web badge + the
                                     //      new 2 s "[dbg] приём: байт=N"
