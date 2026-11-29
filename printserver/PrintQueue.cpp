@@ -102,28 +102,14 @@ void PrintQueue::markFormat(int clientId, bool pwgRaster) {
   writerIsPwg[clientId] = pwgRaster;   // honored at endJob() via file extension
 }
 
-void PrintQueue::writeByte(int clientId, uint8_t b) {
-  if (clientId < 0 || clientId >= MAX_CONCURRENT_JOBS || !writers[clientId]) return;
-  // 2.4.11 disk-full guard BEFORE the write: once free space drops under
-  // the headroom, fail the writer instead of feeding littlefs's allocator.
-  // The plain write()!=1 test below relied on littlefs returning 0 bytes on
-  // a full FS - true on the host shim, but on the DEVICE the allocator
-  // itself crashed with IntegerDivideByZero (field crash 2.4.10: spool at
-  // 1404/1408 KiB, writeByte -> File::write -> lfs_alloc). Stop EARLY:
-  // writerFailed[] discards the job at endJob() cleanly, no reboot, and the
-  // client (IPP/raw) sees an honest refused/discard log line.
-  if (freeBytes() <= WRITE_HEADROOM) {
-    writerFailed_[clientId] = true;
-    return;
-  }
-  if (writers[clientId].write(b) != 1) writerFailed_[clientId] = true;  // flash full mid-job
-  if (++writerBytes[clientId] % 4096 == 0) writers[clientId].flush();
-}
-
 void PrintQueue::write(int clientId, const uint8_t* buf, size_t len) {
   if (clientId < 0 || clientId >= MAX_CONCURRENT_JOBS || !writers[clientId] || !buf || !len) return;
-  // 2.4.11: same headroom guard as writeByte (see above) - the buffered
-  // write path must never hand the last blocks to the allocator either.
+  // 2.4.11 disk-full guard BEFORE the write (now the ONLY write path,
+  // 2.4.12): the raw pump used to feed writeByte() one byte per call, and
+  // each call ran this guard's usedBytes() - a full filesystem walk over
+  // flash. 512 walks per 512-byte chunk collapsed the receive rate to
+  // ~512 B per 2 s in the field (Windows "ошибки печати" retries, a hot
+  // MCU). writeByte() is gone; one guard check per chunk now.
   if (freeBytes() <= WRITE_HEADROOM) {
     writerFailed_[clientId] = true;
     return;

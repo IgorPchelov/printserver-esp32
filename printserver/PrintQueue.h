@@ -25,8 +25,10 @@ public:
   void begin();
   bool startJob(int clientId);               // open a spool file for a new incoming job
   void markFormat(int clientId, bool pwgRaster); // remember doc format for this job
-  void write(int clientId, const uint8_t* buf, size_t len);  // buffered write
-  void writeByte(int clientId, uint8_t b);
+  // Chunked write (2.4.12: the ONLY write path - the per-byte writeByte()
+  // ran the freeBytes() guard once per BYTE, a full FS walk each time; the
+  // raw receive rate collapsed to ~512 B/2 s in the field).
+  void write(int clientId, const uint8_t* buf, size_t len);
   // Finalize or discard. Returns true only if the job was actually stored:
   // cancelled, empty, or write-failed (flash filled mid-transfer) jobs are
   // removed - a truncated file must never print as a half page.
@@ -36,7 +38,7 @@ public:
   // WRITE_HEADROOM above zero so littlefs's allocator is never fed a
   // completely-full FS - on the DEVICE that path crashes inside lfs_alloc
   // with IntegerDivideByZero (field crash 2.4.10, backtrace decoded from
-  // the device ELF: writeByte -> File::write -> fwrite -> lfs_file_write ->
+  // the device ELF: File::write -> fwrite -> lfs_file_write ->
   // lfs_ctz_extend -> lfs_alloc, spool 1404/1408 KiB full).
   size_t freeBytes() const;
   // 2.4.11: true once a write on this slot failed (flash full / headroom).

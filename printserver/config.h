@@ -19,7 +19,16 @@
 // it, so anyone can tell which build a flashed box is running. Minor for
 // notable features, patch for small tweaks/fixes.
 #define FIRMWARE_NAME    "ESP Print Server"
-#define FIRMWARE_VERSION "2.4.11"
+#define FIRMWARE_VERSION "2.4.12"
+// 2.4.12: the 2.4.11 disk-full guard ran freeBytes() (a full LittleFS
+// walk over flash) on EVERY writeByte() call - and the raw socket pump fed
+// bytes one by one, so a 512-byte chunk paid 512 filesystem walks. The
+// receive rate collapsed ~150x vs 2.4.10 (field log: the [dbg] pulse grew
+// by exactly 512 B per 2 s, "Загрузка данных" forever, Windows printing
+// "ошибки печати" retries, a hot MCU - the walk IS flash traffic).
+// writeByte() is deleted; the raw pump now makes ONE chunked queue.write()
+// per socket read, and the guard runs once per chunk. Same crash safety,
+// full line speed.
 // 2.4.11: two field bugs closed:
 // (1) IntegerDivideByZero CRASH when the spool filled to the last block
 //     (1404/1408 KiB, a ~1.41 MiB Windows job; backtrace decoded from the

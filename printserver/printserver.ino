@@ -1577,7 +1577,17 @@ void loop() {
       if (n > 0) {
         rawLastByte[i] = millis();         // a REAL byte: re-arm the reaper
         recvBytes += (uint32_t)n;    // badge/[dbg] progress while receiving
-        for (int k = 0; k < n; k++) queue.writeByte(i, buf[k]);
+        // 2.4.12: ONE chunked write per read() - the 2.4.11 loop fed the
+        // socket bytes to writeByte() one at a time, and each call ran the
+        // WRITE_HEADROOM guard, which walks the whole filesystem
+        // (lfs_fs_size over flash). 512 guard runs per 512-byte chunk =
+        // ~150x slower than 2.4.10 (field log: the receive pulse grew by
+        // exactly 512 B per 2 s; a Windows "Загрузка данных" sat on
+        // "ошибки печати" retries until a 67 KiB job finally limped
+        // through). queue.write() checks the guard ONCE for the whole
+        // chunk; its short-write path (w < len) still latches
+        // writerFailed_ for endJob() to discard the truncated job.
+        queue.write(i, buf, (size_t)n);
         // 2.4.9: a raw job arriving byte-by-byte left NO trace until the
         // finalize line (the [dbg] приём pulse is 2 s-cadenced). Announce
         // the first byte and then every full 16 KiB - the log now tells
