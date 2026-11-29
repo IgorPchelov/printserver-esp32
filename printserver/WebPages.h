@@ -15,32 +15,52 @@
 
 #include "config.h"      // String (via Arduino.h), FIRMWARE_VERSION / RAW_PORT / IPP_PORT
 
+// ---- byte-count formatter (2.4.8, user request) --------------------------
+// Raw byte counts ("515773", "1103776") are long and hard to read; the
+// user asked for Б / КБ / МБ while keeping the number visibly moving on a
+// slow receive: small values keep one decimal (a 2 s refresh still sees the
+// digit move while a Windows job drips in), bigger values read as whole
+// units. Thresholds: Б below 1 KiB, decimal КБ to 10 KiB, whole КБ to
+// 1 MiB, decimal МБ above ("484 Б", "4.7 КБ", "503 КБ", "1.1 МБ").
+inline String fmtBytes(unsigned long b) {
+  char out[24];
+  if (b < 1024UL)            snprintf(out, sizeof(out), "%lu Б", b);
+  else if (b < 10UL * 1024) snprintf(out, sizeof(out), "%lu.%lu КБ", b / 1024, (b % 1024) * 10 / 1024);
+  else if (b < 1024UL * 1024UL) snprintf(out, sizeof(out), "%lu КБ", b / 1024);
+  else                       snprintf(out, sizeof(out), "%lu.%lu МБ", b / (1024UL * 1024UL), (b % (1024UL * 1024UL)) * 10 / (1024UL * 1024UL));
+  return String(out);
+}
+
 // ---- index page: status table, firmware version as the FIRST row --------
 // Versioning convention (user request): EVERY change to the firmware bumps
 // FIRMWARE_VERSION in config.h (minor for notable features, patch for small
 // tweaks/fixes) - that is what makes this row able to tell builds apart.
-// Row wording (2.4.7, user feedback "зачем мне что-то высчитывать?"):
+// Row wording (2.4.8, user request "в байтах цифры очень длинные"):
 //   - "Печатано байт" = bytes of the CURRENT job fed to LPT so far
-//     (resets at every job boundary; grows while a page prints)
-//   - "Спул" = PAYLOAD bytes: spooled job files in /q, 0 on an idle box
-//     (the old row showed whole-partition LittleFS block usage - a 16 KiB
-//     metadata floor on an EMPTY box read as "занято из 8064 КБ - 16384 Б",
-//     numbers the user had to interpret). The row disappears entirely at
-//     0: nothing to say when there is no queue. While RECEIVING it grows
-//     live (the Windows drip becomes visible here too).
+//     (resets at every job boundary; grows while a page prints), now
+//     formatted Б / КБ / МБ via fmtBytes()
+//   - "Спул" = PAYLOAD bytes: spooled job files in /q, hidden at 0 on an
+//     idle box. While RECEIVING it grows live (the Windows drip becomes
+//     visible here too). The capacity hint next to it is the REAL
+//     filesystem size discovered at runtime (littlefs total), not the
+//     compile-time LITTLEFS_TOTAL guess: on this 16 MB board the
+//     "из 8064 КБ" label asked "why not 16384?" - the partition label
+//     already says 8 МБ for the storage slice, and the hint now states
+//     the actual mounted size, checked at boot (see printserver.ino).
 inline String indexStatusTable(const char* status, const String& netInfo,
                                int pending, unsigned long printed,
-                               unsigned long payload, const char* version) {
+                               unsigned long payload, size_t fsTotal,
+                               const char* version) {
   String flashRow = payload > 0
-    ? String("</td></tr><tr><th>Спул (задания во флэше)</th><td>") + String(payload) + " Б"
-        + String(" <span class=hint>(из ") + String((unsigned)(LITTLEFS_TOTAL / 1024)) + " КБ)</span>"
+    ? String("</td></tr><tr><th>Спул (задания во флэше)</th><td>") + fmtBytes(payload)
+        + String(" <span class=hint>из ") + fmtBytes((unsigned long)fsTotal) + "</span>"
     : String("");
   return String("<style>.hint{color:#666;font-size:.9em;font-weight:normal}</style>"
        "<table><tr><th>Версия прошивки</th><td>") + version
        + "</td></tr><tr><th>Состояние</th><td>" + status
        + "</td></tr><tr><th>Сеть</th><td>" + netInfo
        + "</td></tr><tr><th>Заданий в очереди</th><td>" + String(pending)
-       + "</td></tr><tr><th>Печатано байт</th><td>" + String(printed)
+       + "</td></tr><tr><th>Печатано байт</th><td>" + fmtBytes(printed)
        + " <span class=hint>(текущее задание)</span>"
        + flashRow + "</td></tr></table>";
 }

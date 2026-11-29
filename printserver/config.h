@@ -19,7 +19,60 @@
 // it, so anyone can tell which build a flashed box is running. Minor for
 // notable features, patch for small tweaks/fixes.
 #define FIRMWARE_NAME    "ESP Print Server"
-#define FIRMWARE_VERSION "2.4.7"     // 2.4.7: QUIET-PORT FAST PATH - the
+#define FIRMWARE_VERSION "2.4.8"     // 2.4.8: RAW IDLE-REAPER FIX + WEB LOG +
+                                    //      READABLE NUMBERS. (a) The 2.4.6+
+                                    //      reaper could NEVER fire on a
+                                    //      Windows socket sender that holds
+                                    //      the 9100 connection open after
+                                    //      its last byte: rawLastByte was
+                                    //      bumped on available()>0 alone, so
+                                    //      a stack that keeps reporting
+                                    //      readable-but-empty kept the slot
+                                    //      "fresh" forever - field log: 484 Б
+                                    //      badge + "Загрузка данных" for 5+
+                                    //      minutes, no FINALIZED line, no
+                                    //      close. Now the timestamp moves
+                                    //      only when read() actually yields
+                                    //      bytes; the 30 s reaper then
+                                    //      finalizes the job and closes the
+                                    //      socket (JetDirect semantics).
+                                    //      (b) WEB LOG (user request
+                                    //      "сложно ли вывести отладку в веб?"):
+                                    //      every log line lands in a 4 KB RAM
+                                    //      ring (LogRing.h) served at /log and
+                                    //      shown live in a new "Журнал" section
+                                    //      on the index page (2 s polling) -
+                                    //      testing without a serial monitor
+                                    //      stopped being blind. (c) READABLE
+                                    //      NUMBERS (user request): byte
+                                    //      counts everywhere are fmtBytes()
+                                    //      formatted - "515773 байт" ->
+                                    //      "503.7 КБ" (one decimal below
+                                    //      100 КБ so a slow receive still
+                                    //      visibly moves; whole units above);
+                                    //      [dbg] приём shows the spool
+                                    //      PAYLOAD (payloadBytes, now also
+                                    //      summing open .tmp writers) not
+                                    //      the 16 KiB littlefs block floor;
+                                    //      the "из N КБ" hint is the REAL
+                                    //      mounted size (LittleFS.totalBytes()
+                                    //      at boot: 8064 КБ of the 16 МБ chip -
+                                    //      8 МБ are the two OTA app slots, so
+                                    //      "8064, а не 16384" is correct and
+                                    //      now stated as a checked fact in a
+                                    //      boot line). (d) SPEED: the quiet-
+                                    //      port fast gap is 20 us (~50 KB/s,
+                                    //      was 60 us/~16 KB/s - the 1.1 MB
+                                    //      PWG->PCL job took minutes; the
+                                    //      delay(1) per loop pass is also
+                                    //      skipped while PRINTING/RECEIVING -
+                                    //      the tick taxed every socket read
+                                    //      and engine slice). (e) PWG->PCL
+                                    //      expansion explained: 171 KB PWG in
+                                    //      -> ~1.1 MB PCL out is NORMAL (raster
+                                    //      decompression), not "медленно";
+                                    //      README item 37 documents it.
+                                    // 2.4.7: QUIET-PORT FAST PATH - the
                                     //      user's emulator (only 3.3 V on
                                     //      SELECT: no BUSY, no ACK) paid a
                                     //      ~1 ms acceptance wait per byte:
@@ -329,21 +382,29 @@
                                     // path engages; one BUSY edge / ACK pulse
                                     // anywhere resets it (see quietStreak in
                                     // ParallelPort.cpp)
-#define LPT_QUIET_FAST_US    60UL  // STROBE-period cap for a CONFIRMED quiet
-                                    // port: after N consecutive bytes with
-                                    // zero handshake reaction (emulator with
-                                    // only SELECT wired), the port stops
-                                    // waiting for BUSY/ACK entirely and
-                                    // strobes bytes back-to-back with just
-                                    // this gap. 60 us > 2x the IEEE 1284
-                                    // minimum strobe cycle (5 us strobe low +
-                                    // ~0.5 us setup/hold + margin), so a
-                                    // slow-but-alive printer that lost one
-                                    // edge mid-stream still sees every byte;
-                                    // the count resets the moment any line
-                                    // moves again (see quietStreak in
-                                    // ParallelPort.cpp). 16 KB/s ≈ 100x faster
-                                    // than the 1 ms-per-byte crawl.
+#define LPT_QUIET_FAST_US    20UL  // STROBE-period cap for a CONFIRMED quiet
+                                    // port: after LPT_QUIET_STREAK consecutive
+                                    // bytes with zero handshake reaction
+                                    // (emulator with only SELECT wired), the
+                                    // port stops waiting for BUSY/ACK
+                                    // entirely and strobes bytes back-to-back
+                                    // with just this gap. 20 us still covers
+                                    // the IEEE 1284 minimum strobe cycle with
+                                    // 4x margin (0.5 us low + 0.5 us setup +
+                                    // GPIO settle) - a slow-but-alive printer
+                                    // that lost one edge mid-stream still
+                                    // sees every byte; the count resets the
+                                    // moment any line moves again (see
+                                    // quietStreak in ParallelPort.cpp). The
+                                    // 2.4.7 value (60 us = ~16 KB/s) still
+                                    // crawled: the user's 1.1 MB PWG->PCL job
+                                    // took minutes; 20 us ≈ 50 KB/s. 2.4.8
+                                    // also resets the streak when BUSY is
+                                    // HIGH on ENTRY to the transfer loop (a
+                                    // live printer claiming busy before the
+                                    // byte is the strongest "not passive"
+                                    // signal there is) - see
+                                    // writeByteBudget.
 #define PWG_PUMP_BUDGET_MS    120UL // one pump() pass drains the PWG output
                                     // ring for at most this long before
                                     // returning to loop() (2.4.4): panel

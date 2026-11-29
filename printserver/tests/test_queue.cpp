@@ -101,6 +101,23 @@ int main() {
     CHECK(!q.hasData(), "both jobs drained");
   }
 
+  // ---------- group 2b: payload of an OPEN .tmp writer (2.4.8) ----------
+  // payloadBytes() must count bytes that arrived but are still buffered in
+  // the open writer - the 2.4.7 walk-only version showed 0 mid-receive while
+  // the badge said 484 (field log: "приём: байт=484 | флэш=16384 Б").
+  lfsGlueFormat();
+  {
+    PrintQueue q;
+    q.begin();
+    CHECK(q.startJob(2), "open writer: startJob succeeds");
+    const char* data = "0123456789";      // 10 bytes, NOT flushed/ended yet
+    q.write(2, (const uint8_t*)data, 10);
+    CHECK(q.payloadBytes() == 10,
+          "open writer: payload counts buffered writer bytes (2.4.8)");
+    CHECK(q.endJob(2, false), "open writer: endJob stores it");
+    CHECK(q.payloadBytes() == 10, "finalized .ok: payload still 10");
+  }
+
   // ---------- group 3: reboot policy - begin() purges the whole queue ------
   // User-requested contract: every boot starts with an EMPTY queue (a
   // year-old spooled file must not flush to a newly attached printer).

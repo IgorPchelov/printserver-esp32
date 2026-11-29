@@ -42,12 +42,52 @@
 #include "PwgToPcl.h"
 #include "WebPages.h"
 #include "IppBody.h"
+#include "LogRing.h"
 
 ParallelPort lpt;
 StatusDisplay display;
 StatusLed led;
 PrintQueue queue;
 NetService net;
+
+// ---------------- debug log ring (2.4.8, user request) ----------------
+// Every log line the firmware prints goes through logf()/logln(): it lands
+// BOTH on serial (when a monitor is attached) and in this RAM ring, which
+// /log and the index page serve as plain text - the user tested without a
+// monitor ("Arduino IDE: не подключено") and could not see why a job was
+// stuck. 4 KB static, no allocation; see LogRing.h for the design notes.
+// NOTE: hand-written prototypes below - the Arduino .ino preprocessor
+// inserts ITS generated prototypes right after the first #include block,
+// which lands BEFORE `enum class EngineState` (defined further down with
+// the print engine). A generated `UiState uiFor(EngineState);` there
+// breaks the build ("EngineState was not declared"), so uiFor() keeps an
+// explicit prototype next to the enum instead.
+LogRingT<4096> logRing;
+void logln(const String& s);              // String overload (defined below)
+void logf(const char* fmt, ...);          // printf-style log line
+void logln(const String& s) {             // String overload
+  Serial.println(s);                      // serial story stays identical
+  logRing.append(s.c_str(), s.length());
+}
+void logf(const char* fmt, ...) {
+  char line[192];
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(line, sizeof(line), fmt, ap);
+  va_end(ap);
+  if (n < 0) return;
+  if (n > (int)sizeof(line) - 1) n = (int)sizeof(line) - 1;
+  Serial.println(line);
+  logRing.append(line, (size_t)n);
+}
+
+// ---------------- spool capacity hint (2.4.8) ----------------
+// REAL mounted size of the littlefs partition, read once at boot. The web
+// "Спул ... из N" hint used the compile-time LITTLEFS_TOTAL guess, which
+// read 8064 КБ on a 16 MB board and confused the user ("у нас esp вроде
+// 16384"). totalBytes() is what littlefs actually mounted, so the hint
+// always matches the partition table; a boot line states it once.
+size_t fsTotal = 0;
 
 // ---------------- raw 9100 (JetDirect) ----------------
 // Spool slots shared by ALL inbound protocols: the raw 9100 accept loop AND
@@ -78,6 +118,10 @@ WiFiServer ippServer(IPP_PORT);
 // ---------------- print engine ----------------
 enum class EngineState { IDLE, RECEIVING, PRINTING };
 EngineState engState = EngineState::IDLE;
+UiState uiFor(EngineState e);             // explicit prototype: the .ino
+                                         // preprocessor would insert its
+                                         // generated one before this enum
+                                         // (see the log-ring note above)
 uint32_t printBytes = 0;
 // Bytes RECEIVED by the spool for the job currently being received (2.4.7).
 // While a Windows socket print drips its 168 KB over minutes, the badge and
@@ -138,7 +182,7 @@ void pollButton() {
       // the !isForcedAp() guard above keeps it from re-firing while held.
       // It re-arms for the next hold after new credentials are saved
       // (connectTo() clears the flag) or after a reboot.
-      Serial.println("[btn] long press -> forcing configuration AP");
+      logln("[btn] long press -> forcing configuration AP");
       net.forceAp();                          // STA down, AP up, retries off
       display.setState(UiState::AP_MODE);     // line 2 says "настройка" (not
       led.setMode(UiState::AP_MODE);          // "сеть не найдена") via isForcedAp()
@@ -232,7 +276,7 @@ void engineSwitchJob() {
     pwg.begin(pwgOut, nullptr);    // fresh decoder state for the new job
     pwgActive = true;
     pwgFailed = false;
-    Serial.println("[pwg] job is image/pwg-raster -> converting to PCL");
+    logln("[pwg] job is image/pwg-raster -> converting to PCL");
   }
 }
 
@@ -269,7 +313,7 @@ void processQueue() {
       // log gets the exact reason, the OLED gets the short human text
       // ("output stalled" = LPT dead, not a broken file).
       String pwgErr = pwg.lastError();
-      Serial.println(String("[pwg] dropped: ") + pwgErr);
+      logln(String("[pwg] dropped: ") + pwgErr);
       display.setError(pwgErr == "output stalled" ? "нет ответа LPT" : "битый файл");
       engState = EngineState::IDLE;
       display.setState(uiFor(engState));
@@ -406,7 +450,7 @@ void processQueue() {
       // ring drained AND no pending emission: the PWG job is complete
       queue.markJobState(engineJobId, 9);       // completed
       pwgActive = false;
-      Serial.println("[pwg] job complete (epilogue drained)");
+      logln("[pwg] job complete (epilogue drained)");
       engState = EngineState::IDLE;
       display.setState(uiFor(engState));
       return;
@@ -499,22 +543,42 @@ void handleHttp(WiFiClient c) {
       // (recvBytes) - printBytes stays 0 until the engine starts and "0 байт"
       // on a slow Windows transfer looked like a dead box. While PRINTING,
       // it counts bytes fed to LPT (printBytes), as before.
+      // 2.4.8: the count is fmtBytes()-formatted - "515773 байт" was a hard
+      // to read wall of digits; "503.7 КБ" reads at a glance and the one
+      // decimal keeps the number visibly moving while receiving.
       unsigned long badgeBytes = engState == EngineState::RECEIVING ? recvBytes
                                  : (unsigned long)printBytes;
       char buf[96];
-      snprintf(buf, sizeof(buf), "<span id=badge class='%s'>%s &middot; %lu байт</span>", cls, txt,
-               badgeBytes);
+      snprintf(buf, sizeof(buf), "<span id=badge class='%s'>%s &middot; %s</span>", cls, txt,
+               fmtBytes(badgeBytes).c_str());
       body += buf;
     }
     // status table with the firmware version as its first row (the user
     // needs to see which build the box runs - especially with OTA updates)
     // - see WebPages.h
+    // 2.4.8: real mounted-filesystem size (LittleFS.totalBytes()), not the
+    // compile-time partition guess - see the fsTotal setup note in setup()
     body += indexStatusTable(lptStatusName(lpt.status()), net.info(),
                              queue.pendingCount(), printBytes,
-                             queue.payloadBytes(), FIRMWARE_VERSION);
+                             queue.payloadBytes(), fsTotal, FIRMWARE_VERSION);
     // print endpoints: one endpoint per row (was one long line the user
     // found hard to read) - see WebPages.h
     body += printEndpointsTable(net.ip());
+    // ---- live debug log section (2.4.8, user request) ----
+    // The user tests without a serial monitor; the firmware's own log
+    // lines are the only story of WHY a job is stuck. The section polls
+    // /log every 2 s and shows the last lines; collapsed by default on
+    // narrow screens it stays out of the way (a <details> does both jobs
+    // with zero JS state). Serializing the whole ring per poll is cheap
+    // here (4 KB) and keeps the JS dumb.
+    body += "<h2 style='font-size:1.1em'>Журнал</h2>"
+            "<details open><summary class=hint>последние события прошивки</summary>"
+            "<pre id=log style='background:#f5f5f5;padding:.5em;overflow-x:auto;"
+            "font-size:.85em;white-space:pre-wrap'>загрузка...</pre></details>"
+            "<script>function lp(){fetch('/log').then(r=>r.text()).then(t=>{"
+            "document.getElementById('log').textContent=t;"
+            "setTimeout(lp,2000);}).catch(()=>setTimeout(lp,5000));}"
+            "lp();</script>";
     body += "<p><a href='/wifi'>Настройка WiFi</a> &middot; "
             "<a href='/update'>Обновление прошивки</a></p>"
             // live progress (2.4.4): the user REFRESHED the page manually to
@@ -526,6 +590,20 @@ void handleHttp(WiFiClient c) {
             "setTimeout(function(){location.reload()},3000);</script>"
             "</body></html>";
     httpSend(c, "text/html; charset=utf-8", body);
+  } else if (method == "GET" && path == "/log") {
+    // Debug-log endpoint (2.4.8): the RAM ring as plain text, oldest line
+    // first. Served as text/plain: the index page's fetch() drops it into
+    // a <pre> verbatim, and a desktop browser (curl / "открыть в новой
+    // вкладке") shows the same story without the panel chrome.
+    char tmp[4097];
+    size_t n = logRing.copyOut(tmp, sizeof(tmp) - 1);
+    tmp[n] = 0;
+    // head bytes of an evicted line would begin mid-line: drop up to the
+    // first \n so the text always starts at a line boundary
+    char* start = tmp;
+    if (n && n == sizeof(tmp) - 1 && (start = strchr(tmp, '\n')) != nullptr) start++;
+    else start = tmp;
+    httpSend(c, "text/plain; charset=utf-8", String(start));
   } else if (method == "GET" && path == "/wifi") {
     // Wi-Fi setup page: scanned network list (click to pick) AND manual
     // SSID/password entry - both ways, per user request.
@@ -675,7 +753,7 @@ void handleHttp(WiFiClient c) {
           }
         }
         if (fail.length() == 0 && got == contentLen && Update.end(true)) {
-          Serial.printf("[ota] %ld bytes written into the idle slot, rebooting\n", (long)contentLen);
+          logf("[ota] %ld bytes written into the idle slot, rebooting\n", (long)contentLen);
           httpSend(c, "text/plain; charset=utf-8", "OK. Прошивка записана, перезагрузка...");
           delay(1000);                      // let the response reach the browser
           ESP.restart();                    // boot into the new image
@@ -683,7 +761,7 @@ void handleHttp(WiFiClient c) {
           if (fail.length() == 0)
             fail = String("Update.end: ") + Update.errorString();
           Update.abort();                   // leave the running image untouched
-          Serial.println(String("[ota] failed: ") + fail);
+          logln(String("[ota] failed: ") + fail);
           httpSendCode(c, 500, "Internal Server Error", "text/plain; charset=utf-8", fail);
         }
       }
@@ -757,7 +835,7 @@ void handleIpp(WiFiClient c) {
   // [dbg] line, no [ipp] log at all) the probe/POST line tells whether the
   // phone reached the box at all and which path it hit. Empty request lines
   // (the [ipp] blank in the field log) are TCP keepalives from port probes.
-  Serial.println(String("[ipp] ") + (reqLine.length() ? reqLine.substring(0, 60) : "(empty line - port probe)"));
+  logln(String("[ipp] ") + (reqLine.length() ? reqLine.substring(0, 60) : "(empty line - port probe)"));
   // Line-capped like handleHttp: see the comment there.
   for (int lines = 0; c.connected() && lines < 40; lines++) {
     String h = c.readStringUntil('\r'); c.readStringUntil('\n');
@@ -768,7 +846,7 @@ void handleIpp(WiFiClient c) {
     else if (h.startsWith("expect:") && h.indexOf("100-continue") >= 0) expect100 = true;
   }
   if (contentLength == -1 && !chunked) {
-    Serial.println("[ipp] refused: neither Content-Length nor chunked framing - 400");
+    logln("[ipp] refused: neither Content-Length nor chunked framing - 400");
     // answer, do not just drop the socket: a silently dropped connection is
     // indistinguishable from a dead box and the client retries forever
     c.printf("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -791,7 +869,7 @@ void handleIpp(WiFiClient c) {
     int r = bs.read(hdr + hdrGot, 8 - hdrGot);
     if (r > 0) { hdrGot += (size_t)r; continue; }
     if (r == 0 && c.connected()) { continue; }     // wait state (pump ran)
-    Serial.println("[ipp] refused: IPP header never arrived - 400");
+    logln("[ipp] refused: IPP header never arrived - 400");
     c.printf("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     c.stop();
     return;
@@ -827,9 +905,9 @@ void handleIpp(WiFiClient c) {
     ippLastCreatedId = ippOpenJobId;
   }
   if (printJob && slot < 0)
-    Serial.println("[ipp] Print-Job refused: no slot free or flash full");
+    logln("[ipp] Print-Job refused: no slot free or flash full");
   if (createJob && slot < 0)
-    Serial.println("[ipp] Create-Job refused: no slot free or flash full");
+    logln("[ipp] Create-Job refused: no slot free or flash full");
   if (sendDoc) {
     // Pair with the job Create-Job opened. Android does Create-Job ->
     // Send-Document on the same connection; the job-id attribute in the
@@ -1061,7 +1139,7 @@ void handleIpp(WiFiClient c) {
       // cancel the pending job if it is still waiting in the spool; a job
       // mid-print cannot be stopped mid-page (no pause/resume on LPT)
       bool cancelled = queue.removeJobById(reqJobId ? reqJobId : ippLastCreatedId);
-      if (cancelled) Serial.printf("[ipp] Cancel-Job: removed job %u from the spool\n",
+      if (cancelled) logf("[ipp] Cancel-Job: removed job %u from the spool\n",
                                     (unsigned)(reqJobId ? reqJobId : ippLastCreatedId));
       // status stays 0 unless the job is unknown (handled by removeJobById
       // returning false -> 0x0404 below)
@@ -1099,7 +1177,7 @@ void handleIpp(WiFiClient c) {
         stored = queue.endJob(slot, truncated);
         rawActive[slot] = false;
         if (opId == 0x0006) { ippOpenSlot = -1; ippOpenJobId = 0; }
-        Serial.printf("[ipp] %s: %u B (job %u)%s\n",
+        logf("[ipp] %s: %u B (job %u)%s\n",
                       opId == 0x0006 ? "Send-Document" : "Print-Job",
                       (unsigned)spoolBytes, (unsigned)jid,
                       truncated ? " - DENIED (truncated transfer)" :
@@ -1141,7 +1219,7 @@ void handleIpp(WiFiClient c) {
     ippResp += (char)0x03;                         // end-of-attributes
     c.print(ippResp);
   }
-  Serial.printf("[ipp] op=0x%04X -> %s\n", (unsigned)opId,
+  logf("[ipp] op=0x%04X -> %s\n", (unsigned)opId,
                 ippStatusText((uint16_t)((unsigned char)ippResp[statusOff] << 8 |
                                         (unsigned char)ippResp[statusOff + 1])));
   c.stop();
@@ -1159,10 +1237,23 @@ void setup() {
   pinMode(PIN_BTN, INPUT_PULLUP);         // BOOT button: hold = configuration AP
 
   LittleFS.begin(true);
+  fsTotal = LittleFS.totalBytes();       // real mounted size (2.4.8): the web
+                                         // "Спул ... из N" hint and the boot
+                                         // line state the ACTUAL partition,
+                                         // not a compile-time guess - on this
+                                         // 16 MB board the storage slice is
+                                         // 0x7E0000 = 8064 КБ (app0+app1 take
+                                         // 8 МБ of the 16), which read as a
+                                         // mismatch against "16384" the user
+                                         // expected; totalBytes() says the
+                                         // same 8064 КБ but now as a checked
+                                         // fact, printed once at boot.
+  logf("[q] spool: %u КБ из %u КБ флэша\n",
+       (unsigned)(LittleFS.usedBytes() / 1024), (unsigned)(fsTotal / 1024));
   lpt.begin();
   queue.begin();   // reboot policy: wipes any queued jobs (see PrintQueue)
   if (queue.purgedAtBoot() > 0)
-    Serial.printf("[q] reboot policy: purged %d queued job(s) from flash\n",
+    logf("[q] reboot policy: purged %d queued job(s) from flash\n",
                   queue.purgedAtBoot());
   net.begin();                           // non-blocking join with stored credentials
   net.waitConnected(panelPump);
@@ -1234,7 +1325,7 @@ void setup() {
   display.setPrinterStatus(lpt.status());   // pump the boot-time status in:
   // with no printer on the port the display must say "принтер не подключен"
   // right away - the callback only fires on a status CHANGE
-  Serial.println("boot ok: " + net.info());
+  logln("boot ok: " + net.info());
 }
 
 void loop() {
@@ -1270,10 +1361,10 @@ void loop() {
     int slot = -1;
     for (int i = 0; i < MAX_RAW_CLIENTS; i++) if (!rawActive[i]) { slot = i; break; }
     if (slot < 0) {
-      Serial.println("[raw] connect refused: no slot free");
+      logln("[raw] connect refused: no slot free");
       nc.stop();      // all slots busy: refuse the connection
     } else {
-      Serial.println("[raw] connect accepted (JetDirect 9100)");
+      logln("[raw] connect accepted (JetDirect 9100)");
       rawClients[slot] = nc; rawActive[slot] = true;
       rawSpooled[slot] = false;               // no spool file yet - see below
       rawLastByte[slot] = millis();
@@ -1288,14 +1379,22 @@ void loop() {
       // returns 0 once the FS is full, endJob() then discards the truncated
       // job instead of finalizing a half page. The accept-time check below
       // covers the "already full" case.
-      rawLastByte[i] = millis();
+      // 2.4.8 idle-reaper fix: rawLastByte is bumped ONLY on bytes that
+      // read() actually returned. The 2.4.6..2.4.7 order bumped it on
+      // available()>0 alone; a Windows box whose TCP stack reports readable
+      // data that never materializes in read() (finished spool, socket held
+      // open - JetDirect close semantics) re-bumped the timer every pass,
+      // so the 30 s reaper below could NEVER fire: the field log showed
+      // "[dbg] приём: байт=484" repeating for 5+ minutes, no FINALIZED
+      // line, OLED stuck on "Загрузка данных". Now such a connection ages
+      // out honestly: the reaper finalizes the stored job and closes.
       if (!rawSpooled[i]) {
         // first payload byte: NOW commit the slot to the queue (startJob
         // opens the .tmp file and the OLED goes to "Загрузка данных").
         // canStore() / startJob() failing here means flash full: drop the
         // connection instead of silently swallowing the job.
         if (!queue.canStore() || !queue.startJob(i)) {
-          Serial.println("[raw] first byte refused: flash full - dropping connection");
+          logln("[raw] first byte refused: flash full - dropping connection");
           rawClients[i].stop();
           rawActive[i] = false;
           continue;
@@ -1313,14 +1412,20 @@ void loop() {
       }
       uint8_t buf[512];
       int n = rawClients[i].read(buf, min(av, (int)sizeof(buf)));
-      recvBytes += (uint32_t)n;      // badge/[dbg] progress while receiving
-      for (int k = 0; k < n; k++) queue.writeByte(i, buf[k]);
+      if (n > 0) {
+        rawLastByte[i] = millis();         // a REAL byte: re-arm the reaper
+        recvBytes += (uint32_t)n;    // badge/[dbg] progress while receiving
+        for (int k = 0; k < n; k++) queue.writeByte(i, buf[k]);
+      }
+      // n <= 0 with available()>0: nothing actually arrived - see the
+      // 2.4.8 comment above; rawLastByte stays stale so the reaper below
+      // can fire and finalize/close a wordless-but-connected Windows peer.
     } else if (!rawClients[i].connected()) {
       // a probe (never spooled) closes here with zero trace; a spooled
       // client finishing its transfer finalizes the job
       if (rawSpooled[i]) {
         bool stored = queue.endJob(i, false);
-        Serial.printf("[raw] slot %d: peer closed - job %s\n", i,
+        logf("[raw] slot %d: peer closed - job %s\n", i,
                       stored ? "finalized (queued for printing)" :
                                "discarded (empty/failed writes)");
       }
@@ -1357,12 +1462,12 @@ void loop() {
         // finalize (2.4.6): see the comment above - the data on disk is
         // complete; cancelling here killed every Windows socket print.
         bool stored = queue.endJob(i, false);
-        Serial.printf("[raw] slot %d: idle %lus - job FINALIZED%s\n", i,
+        logf("[raw] slot %d: idle %lus - job FINALIZED%s\n", i,
                       (unsigned long)RAW_IDLE_TIMEOUT_MS / 1000,
                       stored ? " (Windows-style sender, queued for printing)" :
                                " (empty/failed writes, discarded)");
       } else {
-        Serial.printf("[raw] slot %d: idle %lus, no data - dropping connection\n", i,
+        logf("[raw] slot %d: idle %lus, no data - dropping connection\n", i,
                       (unsigned long)RAW_IDLE_TIMEOUT_MS / 1000);
       }
       rawClients[i].stop();
@@ -1379,7 +1484,7 @@ void loop() {
   // minute without the pairing request finalizes what arrived (usually
   // nothing) and frees the slot.
   if (ippOpenSlot >= 0 && millis() - ippOpenSince > 30000) {
-    Serial.println("[ipp] Create-Job pairing timed out - dropping half-open spool");
+    logln("[ipp] Create-Job pairing timed out - dropping half-open spool");
     queue.endJob(ippOpenSlot, true);
     rawActive[ippOpenSlot] = false;
     ippOpenSlot = -1; ippOpenJobId = 0;
@@ -1404,29 +1509,37 @@ void loop() {
     // answers "is it printing or hung?" at a glance
     if (millis() - lastDbgPrint > 2000) {
       lastDbgPrint = millis();
-      Serial.printf("[dbg] печать: байт=%lu | q=%d | heap=%u\n",
+      logf("[dbg] печать: байт=%lu | q=%d | heap=%u\n",
                     (unsigned long)printBytes, queue.pendingCount(),
                     (unsigned)ESP.getFreeHeap());
     }
   } else if (engState == EngineState::RECEIVING) {
     // 2 s receive pulse too (2.4.7): a Windows socket print drips over
     // minutes; "q=0, badge 0 байт" with no serial motion read exactly
-    // like a dead box. Shows bytes ARRIVING (recvBytes) + the spool file
-    // growing on flash.
+    // like a dead box. 2.4.8: the flash number is the spool PAYLOAD
+    // (payloadBytes, freshly summed from the open writer), not whole-
+    // partition littlefs block usage - the 2.4.7 line printed the 16 KiB
+    // filesystem floor ("флэш=16384 Б") for a job whose real payload was
+    // 484 Б, numbers the user could not map to anything.
     if (millis() - lastDbgPrint > 2000) {
       lastDbgPrint = millis();
-      Serial.printf("[dbg] приём: байт=%lu | флэш=%u Б | q=%d | heap=%u\n",
+      logf("[dbg] приём: байт=%lu | спул=%u Б | q=%d | heap=%u\n",
                     (unsigned long)recvBytes,
-                    (unsigned)queue.usedBytes(), queue.pendingCount(),
+                    (unsigned)queue.payloadBytes(), queue.pendingCount(),
                     (unsigned)ESP.getFreeHeap());
     }
   } else {
     if (millis() - lastDbg > 10000) {
       lastDbg = millis();
-      Serial.printf("[dbg] %s | lpt=%s | q=%d | heap=%u\n",
+      logf("[dbg] %s | lpt=%s | q=%d | heap=%u\n",
                     net.info().c_str(), lptStatusName(lpt.status()), queue.pendingCount(),
                     (unsigned)ESP.getFreeHeap());
     }
   }
-  delay(1);
+  // 2.4.8: delay(1) only when IDLE. In PRINTING/RECEIVING every loop pass
+  // used to pay a full 1 ms tick - that capped a raw-socket read at ~1
+  // read/ms and taxed every engine byte slice; the WiFi task already gets
+  // its airtime from the stack's own yields, so the tick buys nothing
+  // while busy. Data moves meaningfully faster without it.
+  if (engState == EngineState::IDLE) delay(1);
 }

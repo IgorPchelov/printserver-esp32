@@ -256,20 +256,35 @@ size_t PrintQueue::usedBytes() const {
 }
 
 size_t PrintQueue::payloadBytes() const {
-  // Sum of the spool files' own sizes: .tmp writers in flight + finalized
-  // .ok/.okw. littlefs rounds file sizes up to whole 4 KiB blocks on disk,
-  // but size() reports the FILE length - the payload the user actually
-  // queued (an empty box reads 0, a 168 KB job reads ~168 KB). f.size()
-  // needs the open handle: open+size+close per entry, a few files only.
+  // Spool PAYLOAD: the bytes of job files waiting on flash. Two sources:
+  //  1. OPEN .tmp writers - bytes that arrived but are still in the FS
+  //     write buffer / not flushed to a readable file yet. Summing
+  //     writerBytes[] for every open writer is walk-free and immediate.
+  //  2. finalized .ok/.okw files - read by a directory walk (a handful of
+  //     files, at most one walk per panel render).
+  // The 2.4.7 version only did the walk: a Windows socket job mid-receive
+  // showed payload 0 while its bytes sat in the write buffer (2.4.8 field
+  // log: badge 484 Б but the flash number frozen at the empty floor) - the
+  // user watched a number that would not move while data kept arriving.
+  // littlefs rounds file storage up to whole 4 KiB blocks, but f.size()
+  // reports the FILE length - the payload actually queued, which is the
+  // honest thing to show. Open writers are counted from writerBytes, NOT
+  // from a walk of a file that is still growing.
   size_t sum = 0;
-  File dir = LittleFS.open(QUEUE_FILES_PREFIX);
-  if (!dir || !dir.isDirectory()) return 0;
-  File f;
-  while ((f = dir.openNextFile())) {
-    bool isJob = !f.isDirectory();
-    if (isJob) sum += (size_t)f.size();
-    f.close();
+  for (int i = 0; i < MAX_CONCURRENT_JOBS; i++) {
+    if (writers[i]) sum += writerBytes[i];        // in-flight .tmp writer
   }
-  dir.close();
+  if (sum == 0) {
+    // fast path: no open writers - only finalized jobs can add payload
+    File dir = LittleFS.open(QUEUE_FILES_PREFIX);
+    if (!dir || !dir.isDirectory()) return 0;
+    File f;
+    while ((f = dir.openNextFile())) {
+      bool isJob = !f.isDirectory();
+      if (isJob) sum += (size_t)f.size();
+      f.close();
+    }
+    dir.close();
+  }
   return sum;
 }

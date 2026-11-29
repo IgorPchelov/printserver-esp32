@@ -44,29 +44,42 @@ static int rowCount(const String& html) {
 }
 
 int main() {
+  // ---------- fmtBytes (2.4.8, user request: readable units) ----------
+  CHECK(fmtBytes(0UL) == "0 Б", "fmtBytes: zero is plain");
+  CHECK(fmtBytes(483UL) == "483 Б", "fmtBytes: sub-KB plain bytes");
+  CHECK(fmtBytes(1024UL) == "1.0 КБ", "fmtBytes: 1 KiB one decimal");
+  CHECK(fmtBytes(4832UL) == "4.7 КБ", "fmtBytes: decimal КБ under 10 KiB");
+  CHECK(fmtBytes(171703UL) == "167 КБ", "fmtBytes: 171703 -> 167 КБ (whole)");
+  CHECK(fmtBytes(515773UL) == "503 КБ", "fmtBytes: 515773 -> 503 КБ (whole)");
+  CHECK(fmtBytes(1103776UL) == "1.0 МБ", "fmtBytes: 1 MiB one decimal МБ");
+  CHECK(fmtBytes((10UL * 1024UL * 1024UL) + 512UL * 1024UL) == "10.5 МБ",
+        "fmtBytes: 10.5 MiB one decimal");
+
   // ---------- index status table: version as the first row ----------
   String st = indexStatusTable("готов", "Home IP=192.168.1.45 RSSI=-52dBm",
-                               7, 123456UL, 789UL, "9.9.9");
+                               7, 123456UL, 789UL, 8257536UL, "9.9.9");
   CHECK(rowCount(st) == 6, "status: 6 rows (version + 5 status lines)");
   CHECK(insideRow(st, "9.9.9", 0), "status: version value in row 1");
   CHECK(insideRow(st, "Версия прошивки", 0), "status: row 1 labeled 'Версия прошивки'");
   CHECK(insideRow(st, "готов", 1), "status: printer state in row 2");
   CHECK(insideRow(st, "RSSI=-52dBm", 2), "status: network info in row 3");
   CHECK(insideRow(st, ">7<", 3), "status: pending jobs count in row 4");
-  CHECK(insideRow(st, "123456", 4), "status: printed bytes in row 5");
+  CHECK(insideRow(st, "120 КБ", 4), "status: printed bytes fmtBytes'd in row 5");
   CHECK(insideRow(st, "789 Б", 5), "status: spool payload value in row 6");
   CHECK(insideRow(st, "Спул", 5),
         "status: row 6 labeled 'Спул (задания во флэше)'");
+  CHECK(insideRow(st, "7.8 МБ", 5),
+        "status: capacity hint is the REAL mounted size (2.4.8)");
   CHECK(insideRow(st, "текущее задание", 4),
         "status: printed-bytes row hints it counts the current job");
   CHECK(st.indexOf("9.9.9") < st.indexOf("готов"), "status: version row above state row");
-  CHECK(indexStatusTable("готов", "net", 0, 0, 0, FIRMWARE_VERSION)
+  CHECK(indexStatusTable("готов", "net", 0, 0, 0, 8257536UL, FIRMWARE_VERSION)
           .indexOf(FIRMWARE_VERSION) > 0,
         "status: builder renders the live FIRMWARE_VERSION");
   // 2.4.7: payload 0 -> the spool row is HIDDEN (idle box shows no usage
   // numbers at all - "16384 Б занято из 8064 КБ" on an empty box confused
   // the user)
-  String idle = indexStatusTable("готов", "net", 0, 0, 0UL, FIRMWARE_VERSION);
+  String idle = indexStatusTable("готов", "net", 0, 0, 0UL, 8257536UL, FIRMWARE_VERSION);
   CHECK(rowCount(idle) == 5, "status: idle box - spool row hidden at payload 0");
   CHECK(idle.indexOf("Спул") < 0, "status: no 'Спул' text when payload is 0");
 

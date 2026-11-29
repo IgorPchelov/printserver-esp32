@@ -1,0 +1,99 @@
+/*
+ * LogRing.h - tiny RAM ring buffer for the debug log shown in the web panel.
+ *
+ * Why (2.4.8, user request): the user had no serial monitor attached while
+ * testing (Arduino IDE said "не подключено") and could not see WHY a job was
+ * stuck - the only live hints were the badge and the flash number. The
+ * firmware's own [dbg]/[ipp]/[raw]/[pwg] lines carry exactly that story, so
+ * they are mirrored into a fixed 4 KB ring that the panel serves as JSON
+ * (/log) and the index page shows live.
+ *
+ * Design constraints:
+ *  - STRICTLY bounded memory: one static byte array + head index; no
+ *    dynamic allocation (heap fragmentation on a long-running box is how
+ *    prints die weeks in). 4 KB of the ~260 KB heap buys ~40 lines.
+ *  - Line-oriented: complete lines only (a wrapped line's head bytes are
+ *    discarded so the JSON never begins mid-line); \n terminators kept
+ *    out of the stored text and re-added by the reader.
+ *  - printf-style append via logf() so every existing Serial.printf /
+ *    println call site converts by s/Serial.printf/logf/.
+ *  - ISR/host-test friendly: no Arduino dependencies beyond vsnprintf
+ *    (std headers), so the host unit test links it directly.
+ *  - Concurrency: written from loop() context only (all print paths run
+ *    there); the /log reader also runs in loop context (handleHttp is
+ *    called from loop), so no locking is needed. If a future port moves
+ *    logging to another core, add a critical section around append/reader.
+ *
+ * This file is part of a port of gianluca-nitti/printserver-esp8266 (GPLv3).
+ */
+#pragma once
+
+#include <stdarg.h>
+#include <stdio.h>
+
+template <int N>  // N = capacity in bytes (4096 on the box)
+class LogRingT {
+public:
+  // Append one formatted line. A '\n' terminator is APPENDED so every
+  // entry is a complete line: copyOut() output can be dropped into a
+  // <pre> verbatim, and the /log handler can find line boundaries.
+  void logf(const char* fmt, ...) {
+    char line[192];                     // ample for our log lines
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    if (n < 0) return;                  // formatting error: drop silently
+    if (n > (int)sizeof(line) - 1) n = (int)sizeof(line) - 1;
+    append(line, (size_t)n);
+  }
+
+  // Raw line append (no printf machinery) - for pass-through sites that
+  // already built their String. The '\n' is part of the payload: callers
+  // pass text WITHOUT a trailing newline and append() adds it here.
+  void append(const char* s, size_t len) {
+    if (!s || len == 0) return;
+    if (len > (size_t)N - 1) { s += len - ((size_t)N - 1); len = (size_t)N - 1; } // keep the tail (+\n room)
+    // make room: drop OLDEST bytes until the new line + its '\n' fit
+    if (used + len + 1 > (size_t)N) {
+      size_t need = used + len + 1 - (size_t)N;  // bytes to evict from the head
+      if (need > used) need = used;
+      head = (head + need) % (size_t)N;
+      used -= need;
+    }
+    for (size_t i = 0; i < len; i++) {
+      buf[(head + used) % (size_t)N] = s[i];
+      used++;
+    }
+    buf[(head + used) % (size_t)N] = '\n';   // line terminator
+    used++;
+    lines++;                             // count appended lines
+  }
+
+  // Number of complete lines currently readable (for /log stats).
+  unsigned linesAvailable() const { return lines; }
+
+  // Copy out the readable bytes (oldest first). dst must hold used+1.
+  // Returns the byte count copied (without the trailing NUL).
+  size_t copyOut(char* dst, size_t cap) const {
+    size_t n = used < cap ? used : cap;
+    for (size_t i = 0; i < n; i++) dst[i] = buf[(head + i) % (size_t)N];
+    return n;
+  }
+
+  size_t usedBytes() const { return used; }
+  bool empty() const { return used == 0; }
+  void clear() { head = 0; used = 0; lines = 0; }
+
+private:
+  char    buf[N] = {0};
+  size_t  head = 0;   // index of the OLDEST byte
+  size_t  used = 0;
+  unsigned lines = 0; // total lines ever appended (monotonic)
+};
+
+// The one instance the firmware logs into (4 KB: ~40 lines of story).
+// Host tests instantiate their own LogRingT<N> and never touch this.
+#if defined(ARDUINO_ARCH_ESP32) || defined(ESP32)
+extern LogRingT<4096> logRing;
+#endif

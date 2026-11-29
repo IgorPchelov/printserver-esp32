@@ -39,6 +39,10 @@ echo "== Web panel page tests =="
 g++ -std=c++17 -w -I. -I.. -Ihost_syntax/stubs -o test_web \
     test_web.cpp && ./test_web || rc=1
 
+echo "== LogRing (web debug log) tests =="
+g++ -std=c++17 -w -I. -I.. -o test_logring \
+    test_logring.cpp && ./test_logring || rc=1
+
 echo "== firmware syntax check =="
 for f in printserver.ino ParallelPort.cpp PrintQueue.cpp NetService.cpp \
          StatusDisplay.cpp StatusLed.cpp IppBody.cpp; do

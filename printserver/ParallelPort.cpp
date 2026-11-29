@@ -146,6 +146,11 @@ ParallelPort::WriteResult ParallelPort::writeByteBudget(uint8_t b, uint32_t budg
   uint32_t start = millis();
   bool selLow = false;
   uint32_t selLowSince = 0;
+  // 2.4.8: BUSY already HIGH when we come in means a live printer is
+  // claiming busy BEFORE our strobe - the strongest "not passive" signal
+  // there is. Reset the quiet streak so a momentarily floating read can
+  // not keep the port in fast-back-to-back mode across a real busy.
+  if (digitalRead(PIN_LPT_BUSY) == HIGH) quietStreak = 0;
   while (!isAccepting()) {
     if (digitalRead(PIN_LPT_ERROR) == LOW || digitalRead(PIN_LPT_PE) == HIGH)
       return WriteResult::DESELECTED;      // error/paper-out: operator problem
