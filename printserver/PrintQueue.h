@@ -32,6 +32,20 @@ public:
   // removed - a truncated file must never print as a half page.
   bool endJob(int clientId, bool cancel);
   bool canStore();                           // flash space available
+  // 2.4.11: free spool bytes (total - used, clamped). The writer stops at
+  // WRITE_HEADROOM above zero so littlefs's allocator is never fed a
+  // completely-full FS - on the DEVICE that path crashes inside lfs_alloc
+  // with IntegerDivideByZero (field crash 2.4.10, backtrace decoded from
+  // the device ELF: writeByte -> File::write -> fwrite -> lfs_file_write ->
+  // lfs_ctz_extend -> lfs_alloc, spool 1404/1408 KiB full).
+  size_t freeBytes() const;
+  // 2.4.11: true once a write on this slot failed (flash full / headroom).
+  // The raw pump polls it to stop draining a socket into a dead spooler
+  // (see the "спул переполнен" path in printserver.ino).
+  bool writerFailed(int clientId) const {
+    return clientId < 0 || clientId >= MAX_CONCURRENT_JOBS ? false
+                                                           : writerFailed_[clientId];
+  }
   // Spool id of the job being written on this slot (0 = no open writer).
   // The IPP Print-Job response quotes it as the REAL job-id/job-uri - a
   // hardcoded 1 referenced a phantom /job/1 that could collide with a
@@ -82,7 +96,7 @@ private:
   uint32_t writerIds[MAX_CONCURRENT_JOBS] = {0};
   size_t   writerBytes[MAX_CONCURRENT_JOBS] = {0};
   bool     writerIsPwg[MAX_CONCURRENT_JOBS] = {false};
-  bool     writerFailed[MAX_CONCURRENT_JOBS] = {false}; // a write didn't fit
+  bool     writerFailed_[MAX_CONCURRENT_JOBS] = {false}; // a write didn't fit
   File reader;
   uint8_t pbByte = 0;        // pushback() slot: byte to re-read when armed
   bool pbValid = false;      // pushback armed (set by pushback, eaten by read)

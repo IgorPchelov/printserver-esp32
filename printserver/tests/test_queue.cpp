@@ -245,6 +245,40 @@ int main() {
           "queue healthy after the overflow");
   }
 
+  // ---------- group 8b: WRITE_HEADROOM stops the writer BEFORE a full FS ----------
+  // The 2.4.11 device crash: writeByte kept feeding littlefs until the FS
+  // was 1404/1408 KiB full, and littlefs's allocator itself hit a
+  // IntegerDivideByZero (decoded from the device backtrace: lfs_alloc via
+  // lfs_file_write via File::write via PrintQueue::writeByte). The writer
+  // now refuses bytes once free space is at/below WRITE_HEADROOM, so the
+  // allocator is never handed a completely-full FS. Pin that contract:
+  // after a monster write, writerFailed() latches AND freeBytes() never
+  // dropped to zero (the headroom is exactly the cushion the allocator
+  // needed).
+  lfsGlueFormat();
+  {
+    PrintQueue q;
+    q.begin();
+    CHECK(q.startJob(0), "headroom test: startJob succeeds");
+    CHECK(!q.writerFailed(0), "headroom test: writer starts healthy");
+    uint8_t buf[1024];
+    memset(buf, 'x', sizeof(buf));
+    for (int i = 0; i < 200; i++) {
+      q.write(0, buf, sizeof(buf));
+      if (q.writerFailed(0)) break;      // the spooler said stop (2.4.11)
+    }
+    CHECK(q.writerFailed(0), "headroom test: monster write latches failure");
+    CHECK(q.freeBytes() > 0,
+          "headroom test: FS never filled to the last block");
+    CHECK(q.freeBytes() <= WRITE_HEADROOM,
+          "headroom test: writer stopped at/below the headroom");
+    CHECK(!q.endJob(0, false), "headroom test: truncated job discarded");
+    // the queue still works after the refusal:
+    spool(q, 1, "after-headroom", false);
+    CHECK(q.hasData() && drain(q) == "after-headroom",
+          "queue healthy after the headroom refusal");
+  }
+
   // ---------- group 9: jobId() accessor (IPP job-id/job-uri regression) ----
   // The IPP Print-Job response quotes the REAL spool id via jobId(): a
   // hardcoded 1 used to point at a phantom /job/1 that could collide with

@@ -158,6 +158,15 @@ bool rawDead[MAX_RAW_CLIENTS] = {false};
 // jobs sequentially anyway; a second concurrent sender would show a merged
 // count - honest enough for a progress indicator.
 uint32_t recvBytes = 0;
+// 2.4.11: FROZEN numerator for a finished PWG job. At completion the
+// engine used to drop pwgActive first, so the panel/badge/[dbg] numerator
+// flipped from the INPUT position (pwg.inputFed(), <= the job size) to the
+// PCL OUTPUT count (printBytes, ~6x the input) while the denominator stayed
+// the job size - the status row read "1.0 МБ из 304 КБ (356%)" right after
+// a perfect print. The completion path now latches the input position
+// here; every display site quotes max(pwgActive ? inputFed : printBytes,
+// lastPwgFed) so a finished job keeps its honest 100%.
+uint32_t lastPwgFed = 0;
 UiState uiFor(EngineState e) {
   return e == EngineState::RECEIVING ? UiState::RECEIVING :
          e == EngineState::PRINTING  ? UiState::PRINTING  :
@@ -245,6 +254,17 @@ void panelPump() {
 // ---- PWG->PCL conversion state (active when queue.currentJobIsPwg()) ----
 PwgToPcl pwg;
 bool pwgActive = false;
+// 2.4.11: the ONE numerator for every "напечатано A из Б" display site.
+// While a PWG job prints: the INPUT position (pwg.inputFed()). After it
+// completes (pwgActive dropped): the LATCHED value - NOT printBytes, which
+// counts the ~6x-inflated PCL output and reads as "356%" against the
+// input-size denominator. Raw pass-through jobs have no decoder: LPT bytes
+// are the input bytes, printBytes stays the numerator.
+static unsigned long engineDoneBytes() {
+  if (pwgActive) { lastPwgFed = pwg.inputFed(); return lastPwgFed; }
+  if (lastPwgFed) return lastPwgFed;         // latched at completion
+  return printBytes;                          // raw job (or idle): LPT bytes
+}
 bool pwgFailed = false;
 // Panel service bookkeeping for the non-blocking print engine (2.4.2):
 // while the engine waits out a busy printer, the OLED/LED/LPT poll and the
@@ -297,6 +317,10 @@ void engineSwitchJob() {
   // session's earlier jobs). Reset at the job boundary: the number the
   // panel shows always describes the print in progress / just finished.
   printBytes = 0;
+  // 2.4.11: clear the latched PWG numerator too (engineDoneBytes): a new
+  // job must not inherit the finished job's 100% while its own counter
+  // is still at zero.
+  lastPwgFed = 0;
   // 2.4.9 "A из Б (N%)": the job's file size, captured once at the
   // boundary. PrintQueue owns the reader; expose the size through a new
   // currentJobSize() so the panel can compute the percentage without
@@ -339,6 +363,7 @@ void processQueue() {
     if (pwgFailed) {                     // broken raster: drop, keep serving
       queue.dropCurrent();
       pwgFailed = false; pwgActive = false;
+      lastPwgFed = 0;         // 2.4.11: drop latches no numerator (engineDoneBytes)
       // say WHY the page died: pwg.lastError() is "bad sync"/"bad header"/
       // "line too wide"/"unsupported colorspace"/"output stalled" - the serial
       // log gets the exact reason, the OLED gets the short human text
@@ -581,9 +606,11 @@ void handleHttp(WiFiClient c) {
       // (pwg.inputFed()) - the PCL OUTPUT inflates ~6x over the compressed
       // raster, and a badge that counts output bytes showed "1.0 МБ" for a
       // 309 КБ job (the field report: "почему 350%?").
+      // 2.4.11: engineDoneBytes() also latches that INPUT value after the
+      // job completes - the badge kept flipping to the OUTPUT count right
+      // after the last byte ("1.0 МБ из 304 КБ (356%)" in the field log).
       unsigned long badgeBytes = engState == EngineState::RECEIVING ? recvBytes
-                                 : (pwgActive ? pwg.inputFed()
-                                              : (unsigned long)printBytes);
+                                 : engineDoneBytes();
       char buf[96];
       snprintf(buf, sizeof(buf), "<span id=badge class='%s'>%s &middot; %s</span>", cls, txt,
                fmtBytes(badgeBytes).c_str());
@@ -597,8 +624,7 @@ void handleHttp(WiFiClient c) {
     // 2.4.10: for PWG jobs the progress is measured on the INPUT (fed bytes
     // against the job file) - see the badge comment above.
     body += indexStatusTable(lptStatusName(lpt.status()), net.info(),
-                             queue.pendingCount(),
-                             pwgActive ? pwg.inputFed() : printBytes,
+                             queue.pendingCount(), engineDoneBytes(),
                              queue.payloadBytes(), fsTotal, FIRMWARE_VERSION,
                              engineJobBytes);
     // print endpoints: one endpoint per row (was one long line the user
@@ -1254,14 +1280,23 @@ void handleIpp(WiFiClient c) {
         uint8_t buf[1024];
         size_t spoolBytes = 0;        // bytes actually stored (for the log line)
         int r;
+        // 2.4.11: the loop breaks the moment the spool writer refuses
+        // (WRITE_HEADROOM / flash full). IPP is chunked: the body reader
+        // behind bs ends at Content-Length/chunk end, so a spurious
+        // "truncated" answer would go to the client; the explicit
+        // full-flag keeps that honest (a job that did not fit is a
+        // server-error, not a client-desync).
+        bool full = false;
         while ((r = bs.read(buf, sizeof(buf))) != 0) {
           if (r < 0) { truncated = true; break; }
           queue.write(slot, buf, (size_t)r);
+          if (queue.writerFailed(slot)) { full = true; break; }
           spoolBytes += (size_t)r;
           recvBytes = (uint32_t)spoolBytes;   // badge/[dbg] pulse while spooling
         }
+        if (full) logln("[ipp] спул переполнен: задание отброшено (не влезло во флэш)");
         uint32_t jid = queue.jobId(slot);    // 0 after endJob - capture first
-        stored = queue.endJob(slot, truncated);
+        stored = queue.endJob(slot, truncated || full);
         rawActive[slot] = false;
         if (opId == 0x0006) { ippOpenSlot = -1; ippOpenJobId = 0; }
         logf("[ipp] %s: %u B (job %u)%s\n",
@@ -1477,6 +1512,28 @@ void loop() {
     bool sockOk = rawClients[i];
     if (!sockOk && !rawDead[i]) rawDead[i] = true;    // FIN/failure observed
     int av = sockOk ? rawClients[i].available() : 0;
+    // 2.4.11: stop DRAINING a socket whose spool writes already failed.
+    // writeByte's WRITE_HEADROOM guard flips writerFailed[] once the FS is
+    // at its limit; every further read() from the socket is bytes read and
+    // thrown away - the 2.4.10 field log shows the box mopping up 1.3 MiB
+    // into the void at full line speed while the job on disk is already
+    // doomed, and the funnels that follow all the way to the littlefs
+    // allocator crash. Kill the slot NOW: discard, log, close - the client
+    // retries or reports the refusal like an adult instead of re-meeting
+    // a rebooted box.
+    if (av > 0 && rawSpooled[i] && queue.writerFailed(i)) {
+      queue.endJob(i, true);
+      logf("[raw] slot %d: спул переполнен (задание %s не влезло) - соединение закрыто, задание отброшено\n",
+                    i, fmtBytes((unsigned long)recvBytes).c_str());
+      rawClients[i].stop();
+      rawActive[i] = false;
+      rawDead[i] = false;
+      if (engState == EngineState::RECEIVING) {
+        engState = EngineState::IDLE;
+        display.setState(uiFor(engState));
+      }
+      continue;
+    }
     if (av > 0) {
       // No canStore() poll here (it walks the FS): a mid-receive fill is
       // caught exactly by PrintQueue's sticky write-failure flag - writeByte
@@ -1623,7 +1680,10 @@ void loop() {
       // compressed raster and read as "350% and slow" in the field, while
       // the conversion was in fact at 350/6 = 58% of the input. Raw
       // pass-through jobs keep quoting LPT bytes (printBytes).
-      unsigned long done = pwgActive ? pwg.inputFed() : printBytes;
+      // 2.4.11: engineDoneBytes() latches the INPUT value after completion
+      // too - the pulse used to flip to the OUTPUT count on the last line
+      // ("1.0 МБ из 304 КБ (356%)" in the field log).
+      unsigned long done = engineDoneBytes();
       logf("[dbg] печать: %s из %s (%u%%) | q=%d | heap=%u\n",
                     fmtBytes(done).c_str(),
                     engineJobBytes ? fmtBytes((unsigned long)engineJobBytes).c_str() : "?",

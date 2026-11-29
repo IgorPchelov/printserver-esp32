@@ -68,6 +68,23 @@ bool PrintQueue::canStore() {
   return (size_t)LittleFS.totalBytes() - (size_t)LittleFS.usedBytes() > QUEUE_FREE_MARGIN;
 }
 
+// 2.4.11: headroom the writer must leave on the FS. The 2.4.10 field crash
+// (backtrace: lfs_alloc -> IntegerDivideByZero inside littlefs, from
+// PrintQueue::writeByte via File::write) fired when the spool filled to the
+// last block: littlefs's allocator divides by a count that reaches zero on
+// a completely full filesystem, and the framework build has no guard.
+// QUEUE_FREE_MARGIN (256 KiB) used to be the only brake, checked at
+// accept-time and (2.4.11) per finalized job - but writeByte() kept going
+// through canStore()'s margin into the last blocks, so a job LARGER than
+// the spool still walked the allocator right into the div-by-zero. The
+// writer now refuses bytes once free space is under WRITE_HEADROOM, well
+// above the crash zone; endJob() discards the truncated job honestly.
+size_t PrintQueue::freeBytes() const {
+  size_t total = (size_t)LittleFS.totalBytes();
+  size_t used = (size_t)LittleFS.usedBytes();
+  return used > total ? 0 : total - used;
+}
+
 bool PrintQueue::startJob(int clientId) {
   if (clientId < 0 || clientId >= MAX_CONCURRENT_JOBS) return false;
   if (writers[clientId]) writers[clientId].close();
@@ -87,14 +104,32 @@ void PrintQueue::markFormat(int clientId, bool pwgRaster) {
 
 void PrintQueue::writeByte(int clientId, uint8_t b) {
   if (clientId < 0 || clientId >= MAX_CONCURRENT_JOBS || !writers[clientId]) return;
-  if (writers[clientId].write(b) != 1) writerFailed[clientId] = true;  // flash full mid-job
+  // 2.4.11 disk-full guard BEFORE the write: once free space drops under
+  // the headroom, fail the writer instead of feeding littlefs's allocator.
+  // The plain write()!=1 test below relied on littlefs returning 0 bytes on
+  // a full FS - true on the host shim, but on the DEVICE the allocator
+  // itself crashed with IntegerDivideByZero (field crash 2.4.10: spool at
+  // 1404/1408 KiB, writeByte -> File::write -> lfs_alloc). Stop EARLY:
+  // writerFailed[] discards the job at endJob() cleanly, no reboot, and the
+  // client (IPP/raw) sees an honest refused/discard log line.
+  if (freeBytes() <= WRITE_HEADROOM) {
+    writerFailed_[clientId] = true;
+    return;
+  }
+  if (writers[clientId].write(b) != 1) writerFailed_[clientId] = true;  // flash full mid-job
   if (++writerBytes[clientId] % 4096 == 0) writers[clientId].flush();
 }
 
 void PrintQueue::write(int clientId, const uint8_t* buf, size_t len) {
   if (clientId < 0 || clientId >= MAX_CONCURRENT_JOBS || !writers[clientId] || !buf || !len) return;
+  // 2.4.11: same headroom guard as writeByte (see above) - the buffered
+  // write path must never hand the last blocks to the allocator either.
+  if (freeBytes() <= WRITE_HEADROOM) {
+    writerFailed_[clientId] = true;
+    return;
+  }
   size_t w = writers[clientId].write(buf, len);
-  if (w < len) writerFailed[clientId] = true;   // truncated write: flash full
+  if (w < len) writerFailed_[clientId] = true;   // truncated write: flash full
   writerBytes[clientId] += len;
   if (writerBytes[clientId] % 4096 < len) writers[clientId].flush();  // ~every 4 KB
 }
@@ -108,7 +143,7 @@ bool PrintQueue::endJob(int clientId, bool cancel) {
   if (clientId < 0 || clientId >= MAX_CONCURRENT_JOBS || !writers[clientId]) return false;
   uint32_t id = writerIds[clientId];
   bool empty = writerBytes[clientId] == 0;
-  bool failed = writerFailed[clientId];
+  bool failed = writerFailed_[clientId];
   String tmp = jobPath(id, false);
   writers[clientId].close();
   writers[clientId] = File();
@@ -123,7 +158,7 @@ bool PrintQueue::endJob(int clientId, bool cancel) {
     markJobState(id, 3);   // pending: waiting for the print engine
   }
   writerIsPwg[clientId] = false;
-  writerFailed[clientId] = false;
+  writerFailed_[clientId] = false;
   return finalized;
 }
 

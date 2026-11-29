@@ -19,7 +19,23 @@
 // it, so anyone can tell which build a flashed box is running. Minor for
 // notable features, patch for small tweaks/fixes.
 #define FIRMWARE_NAME    "ESP Print Server"
-#define FIRMWARE_VERSION "2.4.10"    // 2.4.10: THE socket-hang root found:
+#define FIRMWARE_VERSION "2.4.11"
+// 2.4.11: two field bugs closed:
+// (1) IntegerDivideByZero CRASH when the spool filled to the last block
+//     (1404/1408 KiB, a ~1.41 MiB Windows job; backtrace decoded from the
+//     device ELF: writeByte -> File::write -> fwrite -> lfs_file_write ->
+//     lfs_ctz_extend -> lfs_alloc - a div-by-zero INSIDE littlefs on a
+//     completely full FS). QUEUE_FREE_MARGIN alone did not stop it: the
+//     job walked past the margin into the last block. Now the writers
+//     (writeByte/write) refuse bytes at WRITE_HEADROOM above empty, the
+//     raw pump and the IPP spool loop STOP draining the client the moment
+//     writerFailed() latches, endJob() discards the truncated job, the
+//     socket closes cleanly - no reboot, no infinite Windows retry loop.
+// (2) "1.0 МБ из 304 КБ (356%)" right after a perfect print: at job
+//     completion pwgActive dropped first and the numerator flipped from
+//     the INPUT position to the ~6x-inflated PCL OUTPUT count while the
+//     denominator stayed the job size. engineDoneBytes() now latches the
+//     input value at completion: the row reads 100% and stays there.    // 2.4.10: THE socket-hang root found:
                                     //      a raw slot was skipped WHOLE by
                                     //      `if (!rawActive[i] || !rawClients[i])
                                     //      continue;` - WiFiClient's operator
@@ -444,6 +460,15 @@
 // ---------------------------------------------------------------- Print queue (LittleFS)
 #define QUEUE_FILES_PREFIX "/q/"             // directory for spooled jobs
 #define QUEUE_FREE_MARGIN  (256 * 1024)      // stop accepting below this free space
+// 2.4.11: the spool WRITER stops this many bytes above an empty filesystem.
+// The 2.4.10 device crash (IntegerDivideByZero inside littlefs's lfs_alloc,
+// spool filled to 1404/1408 KiB by a ~1.41 MiB Windows job) fires only on a
+// COMPLETELY full FS, and QUEUE_FREE_MARGIN alone did not stop it: a job
+// larger than the spool walked writeByte() past the margin to the last
+// block. The headroom keeps the allocator out of its div-by-zero zone; the
+// truncated job is then discarded honestly by endJob() (writerFailed), no
+// reboot, and the client sees a clean refusal instead of a crashed box.
+#define WRITE_HEADROOM      (32 * 1024)
 // The spool partition (storage, see partitions-16mb.csv): 0x7E0000 = 7936 KiB.
 // Shown as "занято из N КБ" on the web panel so the usage row reads as a
 // share of a known capacity, not a bare growing number.
