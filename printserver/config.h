@@ -19,7 +19,44 @@
 // it, so anyone can tell which build a flashed box is running. Minor for
 // notable features, patch for small tweaks/fixes.
 #define FIRMWARE_NAME    "ESP Print Server"
-#define FIRMWARE_VERSION "2.4.6"     // 2.4.6: RAW 9100 idle-timeout FIX -
+#define FIRMWARE_VERSION "2.4.7"     // 2.4.7: QUIET-PORT FAST PATH - the
+                                    //      user's emulator (only 3.3 V on
+                                    //      SELECT: no BUSY, no ACK) paid a
+                                    //      ~1 ms acceptance wait per byte:
+                                    //      an IPP page crawled at ~450 B/s
+                                    //      (~7 min for the 193 KB Android
+                                    //      job in the field log) and read
+                                    //      exactly like a hang; the user
+                                    //      rebooted mid-print. writeByte
+                                    //      Budget() now tracks consecutive
+                                    //      bytes with ZERO handshake
+                                    //      reaction; after LPT_QUIET_STREAK
+                                    //      (8) the port is CONFIRMED
+                                    //      passive and strobes bytes
+                                    //      back-to-back (60 us cycle =
+                                    //      ~16 KB/s, 30x faster); any BUSY
+                                    //      edge / ACK pulse resets the
+                                    //      streak and restores the full
+                                    //      IEEE 1284 contract - a real
+                                    //      printer never trips it.
+                                    //      RECEIVE VISIBILITY: while
+                                    //      RECEIVING the web badge + the
+                                    //      new 2 s "[dbg] приём: байт=N"
+                                    //      pulse show bytes ARRIVING at
+                                    //      the spool (recvBytes), not
+                                    //      printBytes (a slow Windows
+                                    //      socket drip showed "0 байт"
+                                    //      and looked dead - the field
+                                    //      log's 168 KB WAS spooling all
+                                    //      along, flash 184320 B). Web
+                                    //      spool row: PAYLOAD bytes (sum
+                                    //      of /q job files), 0 and HIDDEN
+                                    //      on an idle box - the old row
+                                    //      showed whole-partition LittleFS
+                                    //      blocks ("16384 Б занято из 8064
+                                    //      КБ" on an EMPTY box, numbers
+                                    //      the user had to interpret).
+                                    // 2.4.6: RAW 9100 idle-timeout FIX -
                                     //      the 2.4.5 branch called
                                     //      endJob(i, true) = CANCEL: every
                                     //      socket print from a PC (Windows
@@ -275,6 +312,38 @@
                                     // 1284 handshake cap in writeByte /
                                     // writeByteBudget; see the idle-line
                                     // short-circuit there - 2.4.4)
+#define LPT_IDLE_ACCEPT_US   1000UL // acceptance wait per byte on a port that
+                                    // showed NO handshake activity (no BUSY
+                                    // edge, no ACK pulse - plain emulator /
+                                    // bare 3.3 V on SELECT). The short-circuit
+                                    // in writeByteBudget ends the wait after
+                                    // this instead of burning T_ACCEPT_MS:
+                                    // ~1 ms keeps line timings generous for
+                                    // slow GPIO settling while capping a
+                                    // quiet port at ~1 KB/s per loop pass -
+                                    // a full page still takes minutes, so
+                                    // 2.4.7 gives such sinks a fast path
+                                    // (see LPT_QUIET_FAST_US).
+#define LPT_QUIET_STREAK     8        // consecutive no-reaction bytes that
+                                    // CONFIRM a passive sink before the fast
+                                    // path engages; one BUSY edge / ACK pulse
+                                    // anywhere resets it (see quietStreak in
+                                    // ParallelPort.cpp)
+#define LPT_QUIET_FAST_US    60UL  // STROBE-period cap for a CONFIRMED quiet
+                                    // port: after N consecutive bytes with
+                                    // zero handshake reaction (emulator with
+                                    // only SELECT wired), the port stops
+                                    // waiting for BUSY/ACK entirely and
+                                    // strobes bytes back-to-back with just
+                                    // this gap. 60 us > 2x the IEEE 1284
+                                    // minimum strobe cycle (5 us strobe low +
+                                    // ~0.5 us setup/hold + margin), so a
+                                    // slow-but-alive printer that lost one
+                                    // edge mid-stream still sees every byte;
+                                    // the count resets the moment any line
+                                    // moves again (see quietStreak in
+                                    // ParallelPort.cpp). 16 KB/s ≈ 100x faster
+                                    // than the 1 ms-per-byte crawl.
 #define PWG_PUMP_BUDGET_MS    120UL // one pump() pass drains the PWG output
                                     // ring for at most this long before
                                     // returning to loop() (2.4.4): panel

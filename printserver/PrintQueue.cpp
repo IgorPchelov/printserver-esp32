@@ -254,3 +254,22 @@ bool PrintQueue::removeJobById(uint32_t id) {
 size_t PrintQueue::usedBytes() const {
   return (size_t)LittleFS.usedBytes();
 }
+
+size_t PrintQueue::payloadBytes() const {
+  // Sum of the spool files' own sizes: .tmp writers in flight + finalized
+  // .ok/.okw. littlefs rounds file sizes up to whole 4 KiB blocks on disk,
+  // but size() reports the FILE length - the payload the user actually
+  // queued (an empty box reads 0, a 168 KB job reads ~168 KB). f.size()
+  // needs the open handle: open+size+close per entry, a few files only.
+  size_t sum = 0;
+  File dir = LittleFS.open(QUEUE_FILES_PREFIX);
+  if (!dir || !dir.isDirectory()) return 0;
+  File f;
+  while ((f = dir.openNextFile())) {
+    bool isJob = !f.isDirectory();
+    if (isJob) sum += (size_t)f.size();
+    f.close();
+  }
+  dir.close();
+  return sum;
+}

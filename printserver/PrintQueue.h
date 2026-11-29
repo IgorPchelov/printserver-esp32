@@ -61,6 +61,15 @@ public:
   uint8_t jobStateOf(uint32_t id) const;        // 0 = unknown
   void markJobState(uint32_t id, uint8_t state); // registry upkeep
   size_t usedBytes() const;
+  // Spool PAYLOAD: the actual bytes of job files in /q (.tmp writers +
+  // .ok/.okw finalized), NOT the filesystem's own metadata floor. The web
+  // row used to show LittleFS.usedBytes() - a 16 KiB block-usage floor on
+  // an EMPTY box read as "занято 16 КБ" and confused the user ("зачем мне
+  // что-то высчитывать? логично писать 0"). Payload shows 0 when the box
+  // is idle - and exactly the bytes waiting in the queue otherwise.
+  // (Directory walk on every panel render is fine: the panel re-renders at
+  // most every 3 s and /q holds at most a handful of files.)
+  size_t payloadBytes() const;
   int pendingCount() const { return pending; }
   // How many queued jobs (both flavours) the last begin() removed from /q
   // (user-requested reboot policy). Diagnostic: 0 is not worth a log line.

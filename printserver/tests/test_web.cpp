@@ -54,15 +54,21 @@ int main() {
   CHECK(insideRow(st, "RSSI=-52dBm", 2), "status: network info in row 3");
   CHECK(insideRow(st, ">7<", 3), "status: pending jobs count in row 4");
   CHECK(insideRow(st, "123456", 4), "status: printed bytes in row 5");
-  CHECK(insideRow(st, "789 Б", 5), "status: flash usage value in row 6");
-  CHECK(insideRow(st, "Флэш spool", 5),
-        "status: row 6 labeled 'Флэш spool (занято из N КБ)'");
+  CHECK(insideRow(st, "789 Б", 5), "status: spool payload value in row 6");
+  CHECK(insideRow(st, "Спул", 5),
+        "status: row 6 labeled 'Спул (задания во флэше)'");
   CHECK(insideRow(st, "текущее задание", 4),
         "status: printed-bytes row hints it counts the current job");
   CHECK(st.indexOf("9.9.9") < st.indexOf("готов"), "status: version row above state row");
   CHECK(indexStatusTable("готов", "net", 0, 0, 0, FIRMWARE_VERSION)
           .indexOf(FIRMWARE_VERSION) > 0,
         "status: builder renders the live FIRMWARE_VERSION");
+  // 2.4.7: payload 0 -> the spool row is HIDDEN (idle box shows no usage
+  // numbers at all - "16384 Б занято из 8064 КБ" on an empty box confused
+  // the user)
+  String idle = indexStatusTable("готов", "net", 0, 0, 0UL, FIRMWARE_VERSION);
+  CHECK(rowCount(idle) == 5, "status: idle box - spool row hidden at payload 0");
+  CHECK(idle.indexOf("Спул") < 0, "status: no 'Спул' text when payload is 0");
 
   // ---------- versioning convention: X.Y.Z, bumped every change ----------
   String v = String(FIRMWARE_VERSION);

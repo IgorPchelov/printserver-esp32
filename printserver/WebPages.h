@@ -19,16 +19,22 @@
 // Versioning convention (user request): EVERY change to the firmware bumps
 // FIRMWARE_VERSION in config.h (minor for notable features, patch for small
 // tweaks/fixes) - that is what makes this row able to tell builds apart.
-// Row wording (2.4.6, user questions "what do these numbers MEAN?"):
-//   - "Печатано байт"  = bytes of the CURRENT job fed to LPT so far
+// Row wording (2.4.7, user feedback "зачем мне что-то высчитывать?"):
+//   - "Печатано байт" = bytes of the CURRENT job fed to LPT so far
 //     (resets at every job boundary; grows while a page prints)
-//   - "Занято во флэше" = whole-partition LittleFS usage, not queue payload:
-//     metadata + spool files, 4 KiB block granularity (the ~16 KiB floor
-//     on an empty box is the filesystem's own metadata). A share row shows
-//     usage / total so the number reads as "how full", not a bare size.
+//   - "Спул" = PAYLOAD bytes: spooled job files in /q, 0 on an idle box
+//     (the old row showed whole-partition LittleFS block usage - a 16 KiB
+//     metadata floor on an EMPTY box read as "занято из 8064 КБ - 16384 Б",
+//     numbers the user had to interpret). The row disappears entirely at
+//     0: nothing to say when there is no queue. While RECEIVING it grows
+//     live (the Windows drip becomes visible here too).
 inline String indexStatusTable(const char* status, const String& netInfo,
                                int pending, unsigned long printed,
-                               unsigned long used, const char* version) {
+                               unsigned long payload, const char* version) {
+  String flashRow = payload > 0
+    ? String("</td></tr><tr><th>Спул (задания во флэше)</th><td>") + String(payload) + " Б"
+        + String(" <span class=hint>(из ") + String((unsigned)(LITTLEFS_TOTAL / 1024)) + " КБ)</span>"
+    : String("");
   return String("<style>.hint{color:#666;font-size:.9em;font-weight:normal}</style>"
        "<table><tr><th>Версия прошивки</th><td>") + version
        + "</td></tr><tr><th>Состояние</th><td>" + status
@@ -36,9 +42,7 @@ inline String indexStatusTable(const char* status, const String& netInfo,
        + "</td></tr><tr><th>Заданий в очереди</th><td>" + String(pending)
        + "</td></tr><tr><th>Печатано байт</th><td>" + String(printed)
        + " <span class=hint>(текущее задание)</span>"
-       + "</td></tr><tr><th>Флэш spool (занято из "
-       + String((unsigned)(LITTLEFS_TOTAL / 1024)) + " КБ)</th><td>" + String(used) + " Б"
-       + "</td></tr></table>";
+       + flashRow + "</td></tr></table>";
 }
 
 // ---- index page: print endpoints, one endpoint per table row -------------

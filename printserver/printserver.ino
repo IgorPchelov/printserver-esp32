@@ -79,6 +79,15 @@ WiFiServer ippServer(IPP_PORT);
 enum class EngineState { IDLE, RECEIVING, PRINTING };
 EngineState engState = EngineState::IDLE;
 uint32_t printBytes = 0;
+// Bytes RECEIVED by the spool for the job currently being received (2.4.7).
+// While a Windows socket print drips its 168 KB over minutes, the badge and
+// the [dbg] line show THIS counter - "ПРИЁМ ДАННЫХ · 0 байт" made the user
+// believe nothing was arriving (printBytes is honestly 0 until the engine
+// starts printing). One counter per box, not per slot: the display path
+// only renders it while engState == RECEIVING, and the spoolers finalize
+// jobs sequentially anyway; a second concurrent sender would show a merged
+// count - honest enough for a progress indicator.
+uint32_t recvBytes = 0;
 UiState uiFor(EngineState e) {
   return e == EngineState::RECEIVING ? UiState::RECEIVING :
          e == EngineState::PRINTING  ? UiState::PRINTING  :
@@ -486,9 +495,15 @@ void handleHttp(WiFiClient c) {
                       : engState == EngineState::RECEIVING ? "ПРИЁМ ДАННЫХ"
                       : (lpt.status() == LptStatus::OFFLINE || lpt.status() == LptStatus::UNKNOWN)
                           ? "ПРИНТЕР НЕ ПОДКЛЮЧЁН" : "ГОТОВ";
+      // 2.4.7: while RECEIVING, the badge counts bytes ARRIVING at the spool
+      // (recvBytes) - printBytes stays 0 until the engine starts and "0 байт"
+      // on a slow Windows transfer looked like a dead box. While PRINTING,
+      // it counts bytes fed to LPT (printBytes), as before.
+      unsigned long badgeBytes = engState == EngineState::RECEIVING ? recvBytes
+                                 : (unsigned long)printBytes;
       char buf[96];
       snprintf(buf, sizeof(buf), "<span id=badge class='%s'>%s &middot; %lu байт</span>", cls, txt,
-               (unsigned long)printBytes);
+               badgeBytes);
       body += buf;
     }
     // status table with the firmware version as its first row (the user
@@ -496,7 +511,7 @@ void handleHttp(WiFiClient c) {
     // - see WebPages.h
     body += indexStatusTable(lptStatusName(lpt.status()), net.info(),
                              queue.pendingCount(), printBytes,
-                             queue.usedBytes(), FIRMWARE_VERSION);
+                             queue.payloadBytes(), FIRMWARE_VERSION);
     // print endpoints: one endpoint per row (was one long line the user
     // found hard to read) - see WebPages.h
     body += printEndpointsTable(net.ip());
@@ -1070,6 +1085,7 @@ void handleIpp(WiFiClient c) {
       // Send-Document from the Create-Job pairing. Spool straight here.
       {
         queue.markFormat(slot, isPwg);
+        recvBytes = 0;                  // fresh progress counter (2.4.7)
         uint8_t buf[1024];
         size_t spoolBytes = 0;        // bytes actually stored (for the log line)
         int r;
@@ -1077,6 +1093,7 @@ void handleIpp(WiFiClient c) {
           if (r < 0) { truncated = true; break; }
           queue.write(slot, buf, (size_t)r);
           spoolBytes += (size_t)r;
+          recvBytes = (uint32_t)spoolBytes;   // badge/[dbg] pulse while spooling
         }
         uint32_t jid = queue.jobId(slot);    // 0 after endJob - capture first
         stored = queue.endJob(slot, truncated);
@@ -1284,6 +1301,7 @@ void loop() {
           continue;
         }
         rawSpooled[i] = true;
+        recvBytes = 0;               // fresh progress counter for THIS job (2.4.7)
         // RECEIVING only from IDLE. Overwriting PRINTING here would pause the
         // in-flight job, and the later IDLE->PRINTING transition restarts the
         // PWG decoder on a mid-file reader -> "bad sync" -> job dropped.
@@ -1295,6 +1313,7 @@ void loop() {
       }
       uint8_t buf[512];
       int n = rawClients[i].read(buf, min(av, (int)sizeof(buf)));
+      recvBytes += (uint32_t)n;      // badge/[dbg] progress while receiving
       for (int k = 0; k < n; k++) queue.writeByte(i, buf[k]);
     } else if (!rawClients[i].connected()) {
       // a probe (never spooled) closes here with zero trace; a spooled
@@ -1389,8 +1408,19 @@ void loop() {
                     (unsigned long)printBytes, queue.pendingCount(),
                     (unsigned)ESP.getFreeHeap());
     }
+  } else if (engState == EngineState::RECEIVING) {
+    // 2 s receive pulse too (2.4.7): a Windows socket print drips over
+    // minutes; "q=0, badge 0 байт" with no serial motion read exactly
+    // like a dead box. Shows bytes ARRIVING (recvBytes) + the spool file
+    // growing on flash.
+    if (millis() - lastDbgPrint > 2000) {
+      lastDbgPrint = millis();
+      Serial.printf("[dbg] приём: байт=%lu | флэш=%u Б | q=%d | heap=%u\n",
+                    (unsigned long)recvBytes,
+                    (unsigned)queue.usedBytes(), queue.pendingCount(),
+                    (unsigned)ESP.getFreeHeap());
+    }
   } else {
-    lastDbgPrint = millis();               // reset so a new print logs at once
     if (millis() - lastDbg > 10000) {
       lastDbg = millis();
       Serial.printf("[dbg] %s | lpt=%s | q=%d | heap=%u\n",

@@ -55,7 +55,12 @@ int main() {
     q.begin();
     CHECK(!q.hasData(), "empty queue: hasData false");
     CHECK(q.pendingCount() == 0, "empty queue: pending 0");
+    // 2.4.7: payloadBytes() is the job-file sum, NOT the littlefs block-
+    // usage floor - an empty box reads 0 (the web row hid "16384 Б" of
+    // filesystem metadata behind a usage number the user had to interpret)
+    CHECK(q.payloadBytes() == 0, "empty queue: payload 0 (not the FS floor)");
     spool(q, 0, "HelloPCL", false);
+    CHECK(q.payloadBytes() == 8, "one spooled job: payload counts its bytes");
     CHECK(q.pendingCount() == 1, "one job spooled: pending 1");
     CHECK(q.hasData(), "job is ready to print");
     CHECK(q.currentJobId() == 1, "first job id is 1");
@@ -64,6 +69,7 @@ int main() {
     CHECK(out == "HelloPCL", "round-trip content matches");
     CHECK(!q.hasData(), "queue empty after full read");
     CHECK(q.pendingCount() == 0, "pending back to 0 after full read");
+    CHECK(q.payloadBytes() == 0, "payload back to 0 after the job printed");
   }
 
   // ---------- group 2: the JOB BOUNDARY precondition (engine bug A) ------

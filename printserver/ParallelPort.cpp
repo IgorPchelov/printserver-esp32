@@ -129,6 +129,19 @@ void ParallelPort::resetPrinter() {
 // (The 2.4.1-and-earlier blocking writeByte() twin was removed in 2.4.6:
 // after the non-blocking engine landed, no caller remained - only the
 // dead feedByteToLpt() wrapper in printserver.ino referenced it.)
+//
+// 2.4.7 QUIET-PORT FAST PATH: a "printer" that latches neither BUSY nor ACK
+// (the user's emulator: only 3.3 V on SELECT) paid the LPT_IDLE_ACCEPT_US
+// acceptance wait on EVERY byte - a ~1 ms/byte crawl that made a 200 KB job
+// take minutes and looked exactly like a hang. The port tracks how many
+// consecutive bytes went by with ZERO handshake reaction (quietStreak);
+// once the streak proves the sink is passive, writeByteBudget stops waiting
+// for a handshake AT ALL and strobes bytes back-to-back (LPT_QUIET_FAST_US
+// gap - still way above the IEEE 1284 minimum strobe cycle, so a slow but
+// live printer that misses one edge mid-stream keeps receiving correctly).
+// Any handshake line movement (BUSY edge / ACK pulse) resets the streak,
+// returning the port to the full contract. A REAL printer always toggles
+// BUSY within ~0.5 us of STROBE, so it never crosses the streak threshold.
 ParallelPort::WriteResult ParallelPort::writeByteBudget(uint8_t b, uint32_t budgetMs) {
   uint32_t start = millis();
   bool selLow = false;
@@ -152,6 +165,14 @@ ParallelPort::WriteResult ParallelPort::writeByteBudget(uint8_t b, uint32_t budg
   digitalWrite(PIN_LPT_STROBE, LOW);
   delayMicroseconds(T_STROBE_LOW_US);
   digitalWrite(PIN_LPT_STROBE, HIGH);
+  // Quiet-port fast path (2.4.7): CONFIRMED passive sink - no BUSY edge, no
+  // ACK pulse for LPT_QUIET_STREAK bytes in a row. Strobing back-to-back
+  // (one fast gap) instead of paying the acceptance wait per byte.
+  if (quietStreak >= LPT_QUIET_STREAK) {
+    quietStreak++;
+    delayMicroseconds(LPT_QUIET_FAST_US);
+    return WriteResult::OK;
+  }
   // BUSY rose-and-fell / ACK seen / timeout - same acceptance wait as
   // writeByte. The timeout is ACCEPTANCE-granular: on a real printer BUSY
   // rises within ~0.5 us of STROBE and falls when the byte is stored, so
@@ -174,9 +195,16 @@ ParallelPort::WriteResult ParallelPort::writeByteBudget(uint8_t b, uint32_t budg
     if (!sawBusy && digitalRead(PIN_LPT_ACK) == LOW) break; // very fast printer: ACK already
     if (millis() - tAccept > T_ACCEPT_MS) break;
     // interface never reacted so far: an idle-line sink will never accept;
-    // do not burn the acceptance window on it every byte
-    if (millis() - tAccept > 1 && !sawBusy && !ackSeen) break;
+    // do not burn the acceptance window on it every byte (2.4.4+)
+    if (millis() - tAccept > 1 && !sawBusy && !ackSeen) {
+      // 2.4.7: total silence past the 1 ms mark - count the byte onto the
+      // streak; crossing the threshold flips the port into the fast path
+      // above until some handshake line moves again.
+      quietStreak++;
+      break;
+    }
   }
+  if (sawBusy || ackSeen) quietStreak = 0;  // live printer: full contract back
   return WriteResult::OK;
 }
 
@@ -191,6 +219,14 @@ void ParallelPort::poll() {
   if (digitalRead(PIN_LPT_PE)     == HIGH) wiredMask |= W_PE;
   if (digitalRead(PIN_LPT_ERROR)  == LOW)  wiredMask |= W_ERROR;
   if (digitalRead(PIN_LPT_ACK)    == LOW)  wiredMask |= W_ACK;
+  // A status line moving at all is a live printer: keep the quiet-port
+  // fast path (writeByteBudget, 2.4.7) OFF while any line actually moves.
+  if (digitalRead(PIN_LPT_BUSY) != quietBusyLast ||
+      digitalRead(PIN_LPT_ACK)  != quietAckLast) {
+    quietStreak = 0;
+  }
+  quietBusyLast = digitalRead(PIN_LPT_BUSY);
+  quietAckLast  = digitalRead(PIN_LPT_ACK);
   LptStatus s = rawStatus();
   if (s != debStatus) {
     debStatus = s;

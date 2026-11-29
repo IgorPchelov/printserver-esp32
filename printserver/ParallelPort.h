@@ -70,5 +70,12 @@ public:
 private:
   uint8_t wiredMask = 0;
   LptStatus debStatus = LptStatus::UNKNOWN;
+  // quiet-port fast path (2.4.7, see writeByteBudget): consecutive bytes
+  // with zero handshake reaction + the line levels the streak is measured
+  // against. A real printer toggles BUSY within ~0.5 us of STROBE and never
+  // crosses the threshold; a passive sink (emulator, bare SELECT wire) does
+  // - and gets strobed back-to-back instead of paying the acceptance wait.
+  uint16_t quietStreak = 0;
+  int quietBusyLast = -1, quietAckLast = -1;
   LptStatus rawStatus();
 };
