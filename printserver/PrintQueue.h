@@ -46,10 +46,8 @@ public:
   // deferred writeByteBudget() needs; a "dequeued and thrown away" byte
   // would reprint garbage.
   void pushback();                           // repeat the last read byte
-  size_t currentJobSize() const { return curSize; }
   uint32_t currentJobId()  const { return curId; }
   bool currentJobIsPwg()   const { return curIsPwg; }   // true = needs PWG->PCL conversion
-  uint32_t jobsDone()      const { return doneCount; }
   void dropCurrent();                         // delete job being read (error path)
   // Cancel-Job support: remove a WAITING job by spool id. Mid-print jobs
   // are refused (LPT has no pause/resume); unknown ids return false.
@@ -78,11 +76,9 @@ private:
   bool pbValid = false;      // pushback armed (set by pushback, eaten by read)
   bool pbFresh = false;      // last readByte() returned a real byte
   uint32_t curId = 0;
-  size_t curSize = 0;
   bool curIsPwg = false;
   bool bestIsPwg = false;
   uint32_t nextId = 1;
-  uint32_t doneCount = 0;
   int pending = 0;
   int purgedBoot = 0;        // jobs begin() removed this boot (see purgedAtBoot())
   // rolling job-state registry (jobStateOf/markJobState), oldest replaced
@@ -90,7 +86,6 @@ private:
   uint8_t  histStates[JOB_HISTORY] = {0};
   uint32_t histNext = 0;     // ring index
   void rescan();            // rebuild pending count from directory listing
-  void cleanupStale();      // remove orphaned non-finalized files
   void purgeAll();          // reboot policy: drop every job from /q
   String jobPath(uint32_t id, bool finalized) const;
 };

@@ -42,10 +42,6 @@
 #include "PwgToPcl.h"
 #include "WebPages.h"
 #include "IppBody.h"
-// per-service mDNS instance names (Android shows two entries otherwise both
-// named the same); the Arduino ESPmDNS wrapper only sets ONE global instance,
-// so call the IDF API it is built on directly for the second service
-#include "mdns.h"
 
 ParallelPort lpt;
 StatusDisplay display;
@@ -87,24 +83,6 @@ UiState uiFor(EngineState e) {
   return e == EngineState::RECEIVING ? UiState::RECEIVING :
          e == EngineState::PRINTING  ? UiState::PRINTING  :
          (net.isAp() ? UiState::AP_MODE : UiState::CONNECTED);
-}
-
-void feedByteToLpt(uint8_t b) {
-  if (lpt.writeByte(b, LPT_BUSY_TIMEOUT_MS)) return;
-  // BUSY never fell for the full timeout. Before dropping the half-printed
-  // job, try the one recovery the Centronics interface actually has: the
-  // INIT pulse (>= 50 us, IEEE 1284) resets the printer's interface logic
-  // and often recovers a hung BUSY. If the byte then goes through, the job
-  // continues seamlessly from this very byte.
-  lpt.resetPrinter();
-  if (lpt.writeByte(b, 2000)) return;   // INIT recovered it
-  // Still dead: the job is half-printed; keeping it in the queue would
-  // reprint the WHOLE job later (garbage). Dropping loses the rest - the
-  // operator can reprint from source.
-  queue.dropCurrent();
-  engState = EngineState::IDLE;
-  display.setError("нет ответа LPT");
-  display.setState(uiFor(engState));
 }
 
 // Deferred-write outcome for the non-blocking engine loop: OK went to the
@@ -233,6 +211,13 @@ void engineSwitchJob() {
     pwgActive = false;
   }
   engineJobId = queue.currentJobId();
+  // "Печатано байт" counts the CURRENT job's bytes out to LPT (web badge
+  // + status row + [dbg] line all quote it). It was never reset between
+  // jobs, so after a day of printing the row showed a lifetime total
+  // (36641 in the field log after ONE 39 KB job - the counter carried the
+  // session's earlier jobs). Reset at the job boundary: the number the
+  // panel shows always describes the print in progress / just finished.
+  printBytes = 0;
   queue.markJobState(engineJobId, 5);   // processing: engine feeds this job now
   if (queue.currentJobIsPwg()) {
     pwg.begin(pwgOut, nullptr);    // fresh decoder state for the new job
@@ -1171,22 +1156,16 @@ void setup() {
   ippServer.begin();
 
   // mDNS: advertize _ipp._tcp (Android native discovery), _pdl-datastream (raw)
-  // Per-service instance names (2.4.0): Android lists every advertised
-  // service as a candidate printer; with one shared instance name the list
-  // showed two identical "ESP32-S3 WiFi-to_LPT print server" entries and
-  // there was no telling which is IPP and which the raw socket. The suffix
-  // tells the user which endpoint a picked entry talks to. Arduino's
-  // MDNS.setInstanceName sets ONE global name for all services, so BOTH
-  // per-service names go through the IDF API the wrapper is built on:
-  // in ESP-IDF the global instance name only stamps services added while
-  // it is set (mdns_service_add copies it at creation), and the Arduino
-  // wrapper adds services AFTER the setter - relying on the global call
-  // made the _ipp entry show up with a stale/cached name on Android
-  // (2.4.3 field report: "(IPP)" never visible). Setting the instance
-  // name per service, explicitly, fixes both entries deterministically.
+  // and _http._tcp (the web panel). ONE instance name for all services
+  // (2.4.6, user decision): the box is ONE printer with several doors -
+  // Android tells the entries apart by service TYPE (_ipp vs
+  // _pdl-datastream), not by instance name, and both resolve to the same
+  // LPT port either way. The 2.4.x per-service names ("(IPP)"/"(socket)")
+  // needed a raw IDF API call (the Arduino wrapper sets one GLOBAL
+  // instance name) and only ever existed to work around a one-off glitch
+  // of two same-named entries on the user's phone - see config.h.
   if (MDNS.begin(NetService::hostName().c_str())) {
     MDNS.addService("ipp", "tcp", IPP_PORT);
-    mdns_service_instance_name_set("_ipp", "_tcp", PRINTER_NAME);
     // TXT records tuned for Android's printer validator (2.4.4): the
     // discovery flow (PrinterRegistry / LocalPrinterDiscovery in the
     // Android print service) resolves the service and then probes the
@@ -1206,7 +1185,7 @@ void setup() {
     //                            services (a service without ty is often
     //                            treated as a non-printer by the validator)
     // note= was dropped (2.4.5): it duplicated ty with the same value, and
-    // the two vendor-string TXTs confused some resolvers. Every service now
+    // the two vendor-string TXTs confused some resolvers. Every service
     // carries its OWN UUID: with the _pdl-datastream entry UUID-less, Android
     // keyed it onto the same printer as the _ipp entry and hid one of the
     // two rows, re-showing it whenever the mDNS announce order changed -
@@ -1221,9 +1200,8 @@ void setup() {
     MDNS.addServiceTxt("ipp", "tcp", "product", "esp32s3-lpt");
     MDNS.addServiceTxt("ipp", "tcp", "usb_MFG", "ESP");
     MDNS.addService("pdl-datastream", "tcp", RAW_PORT);
-    mdns_service_instance_name_set("_pdl-datastream", "_tcp", PRINTER_NAME_SOCKET);
     MDNS.addServiceTxt("pdl-datastream", "tcp", "UUID", uuidRaw);
-    MDNS.addServiceTxt("pdl-datastream", "tcp", "ty", PRINTER_NAME_SOCKET);
+    MDNS.addServiceTxt("pdl-datastream", "tcp", "ty", PRINTER_NAME);
     MDNS.addServiceTxt("pdl-datastream", "tcp", "product", "esp32s3-lpt");
     MDNS.addServiceTxt("pdl-datastream", "tcp", "usb_MFG", "ESP");
     MDNS.addService("http", "tcp", HTTP_PORT);
@@ -1321,7 +1299,12 @@ void loop() {
     } else if (!rawClients[i].connected()) {
       // a probe (never spooled) closes here with zero trace; a spooled
       // client finishing its transfer finalizes the job
-      if (rawSpooled[i]) queue.endJob(i, false);
+      if (rawSpooled[i]) {
+        bool stored = queue.endJob(i, false);
+        Serial.printf("[raw] slot %d: peer closed - job %s\n", i,
+                      stored ? "finalized (queued for printing)" :
+                               "discarded (empty/failed writes)");
+      }
       rawClients[i].stop();
       rawActive[i] = false;
       // leave RECEIVING only (never clobber PRINTING - decoder-restart bug,
@@ -1331,12 +1314,38 @@ void loop() {
         display.setState(uiFor(engState));
       }
     } else if (millis() - rawLastByte[i] > RAW_IDLE_TIMEOUT_MS) {
-      // connected() still true but not a byte in RAW_IDLE_TIMEOUT_MS: the
-      // peer is a ghost (crashed mid-send / half-open connection). The
-      // spooled data is incomplete - cancel it (endJob discards), free the
-      // slot. Real print streams never pause this long mid-job.
-      Serial.printf("[raw] slot %d idle %lus - dropping ghost job\n", i, (unsigned long)RAW_IDLE_TIMEOUT_MS / 1000);
-      if (rawSpooled[i]) queue.endJob(i, true);
+      // connected() still true but not a byte in RAW_IDLE_TIMEOUT_MS. Two
+      // different peers end up here, and 2.4.5 mixed them up:
+      //   * a FINISHED SENDER: Windows/CUPS print paths keep the 9100 socket
+      //     OPEN after the last byte and wait for the SERVER to close first
+      //     (JetDirect close semantics). The data on disk is COMPLETE: the
+      //     job must be FINALIZED (endJob(cancel=false)) and printed. 2.4.5
+      //     called endJob(i, true) here - it CANCELLED every such job. Field
+      //     symptom: socket print from a PC, "Загрузка данных" on the OLED,
+      //     then q=0 / "Печатано байт" 0 / flash usage back to the ~16 KiB
+      //     floor after the timeout (or a reboot) - the job silently died.
+      //   * a DEAD SENDER (crashed mid-send / half-open TCP): the spooled
+      //     data is INCOMPLETE - discard it. But bytes > 0 with a peer that
+      //     is still connected() cannot be told apart from the finished
+      //     sender case at this point; the risk balance favours finalizing:
+      //     a half page is exactly what the sender already knowingly lost,
+      //     while cancelling kills EVERY Windows print. A disconnected()
+      //     peer that sent something is finalized by the branch above
+      //     anyway - the ghost window here only fires while connected().
+      // Distinguish what CAN be distinguished: an idle connection that
+      // never spooled a byte is a probe/ghost - drop with no trace.
+      if (rawSpooled[i]) {
+        // finalize (2.4.6): see the comment above - the data on disk is
+        // complete; cancelling here killed every Windows socket print.
+        bool stored = queue.endJob(i, false);
+        Serial.printf("[raw] slot %d: idle %lus - job FINALIZED%s\n", i,
+                      (unsigned long)RAW_IDLE_TIMEOUT_MS / 1000,
+                      stored ? " (Windows-style sender, queued for printing)" :
+                               " (empty/failed writes, discarded)");
+      } else {
+        Serial.printf("[raw] slot %d: idle %lus, no data - dropping connection\n", i,
+                      (unsigned long)RAW_IDLE_TIMEOUT_MS / 1000);
+      }
       rawClients[i].stop();
       rawActive[i] = false;
       if (engState == EngineState::RECEIVING) {

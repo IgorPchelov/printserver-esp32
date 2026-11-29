@@ -50,31 +50,6 @@ void PrintQueue::purgeAll() {
   dir.close();
 }
 
-void PrintQueue::cleanupStale() {
-  File dir = LittleFS.open(QUEUE_FILES_PREFIX);
-  if (!dir || !dir.isDirectory()) return;
-  File f;
-  while ((f = dir.openNextFile())) {
-    String n = f.name();
-    f.close();
-    if (!n.startsWith("/") ) n = String(QUEUE_FILES_PREFIX) + n;
-    if (n.endsWith(".tmp")) {
-      LittleFS.remove(n);   // job never finalized: power loss mid-transfer
-    } else {
-      // Track ids of BOTH finalized flavours (.ok raw, .okw PWG). The old
-      // code parsed only ".ok": a queue holding only Android PWG jobs reset
-      // nextId to 1 on every reboot, and the next spooled job silently
-      // OVERWROTE the oldest queued .okw file (job loss after each reboot).
-      bool pwg = n.endsWith(".okw");
-      if (pwg || n.endsWith(".ok")) {
-        uint32_t id = (uint32_t) n.substring(n.lastIndexOf('/') + 1, n.length() - (pwg ? 4 : 3)).toInt();
-        if (id >= nextId) nextId = id + 1;
-      }
-    }
-  }
-  dir.close();
-}
-
 void PrintQueue::rescan() {
   pending = 0;
   File dir = LittleFS.open(QUEUE_FILES_PREFIX);
@@ -144,7 +119,6 @@ bool PrintQueue::endJob(int clientId, bool cancel) {
     // ".ok" = raw passthrough bytes; ".okw" = PWG raster (needs conversion)
     LittleFS.rename(tmp, jobPath(id, true) + (writerIsPwg[clientId] ? "w" : ""));
     pending++;
-    doneCount++;
     finalized = true;
     markJobState(id, 3);   // pending: waiting for the print engine
   }
@@ -212,7 +186,6 @@ bool PrintQueue::hasData() {
     if (pending > 0) pending--;
     return false;
   }
-  curSize = reader.size();
   return reader && reader.available() > 0;
 }
 

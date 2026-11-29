@@ -46,13 +46,10 @@ public:
   //     retrying is pointless until it comes back.
   enum class WriteResult : uint8_t { OK, TIMEOUT, DESELECTED };
   WriteResult writeByteBudget(uint8_t b, uint32_t budgetMs);
-  // Legacy one-shot (blocking full timeout): true = byte went out.
-  bool writeByte(uint8_t b, uint32_t timeoutMs);
 
   // --- Status ------------------------------------------------------
   LptStatus status();                    // debounced current status
   bool isAccepting();                    // BUSY low && SELECT high && !ERROR && !PE
-  bool ackSeen();                        // consume "ACK pulse seen" flag
   void resetPrinter();                   // pulse INIT line >= 50 us
 
   // Which status lines were actually detected at boot (for diagnostics)
@@ -65,12 +62,6 @@ public:
   // the port" (fail fast, drop with an honest error - do not stall).
   bool selectEverWired() const;
 
-  // Raw line snapshot (true = active assertion, already polarity-normalized)
-  bool rawBusy()   const { return lastBusy; }
-  bool rawPe()     const { return lastPe; }
-  bool rawSelect() const { return lastSelect; }
-  bool rawError()  const { return lastError; }
-
   void poll();                           // call from loop(): debounce + events
 
   // callbacks (set by UI layer)
@@ -78,8 +69,6 @@ public:
 
 private:
   uint8_t wiredMask = 0;
-  bool lastBusy = false, lastPe = false, lastSelect = true, lastError = false;
-  bool ackFlag = false;
   LptStatus debStatus = LptStatus::UNKNOWN;
   LptStatus rawStatus();
 };

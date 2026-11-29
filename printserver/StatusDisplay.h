@@ -51,7 +51,6 @@ public:
   // OLED until now. Updated from loop() every panel pass; 0 hides it.
   void setQueuedJobs(int n) { queuedJobs = n; }
   void tick();                       // periodic refresh, animations
-  void off();                        // display off (power save)
 
   // Horizontal draw offset for a line wider than the 128 px viewport.
   // Pure function (host-testable, see tests/test_scroll.cpp): a triangle

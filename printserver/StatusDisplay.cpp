@@ -49,10 +49,6 @@ void StatusDisplay::setPrinterStatus(LptStatus s) {
   if (printerStatus != s) { printerStatus = s; dirty = true; }
 }
 
-void StatusDisplay::off() {
-  if (u8g2) u8g2->setPowerSave(1);
-}
-
 void StatusDisplay::tick() {
   if (!u8g2) return;
   uint32_t now = millis();

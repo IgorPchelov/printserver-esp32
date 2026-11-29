@@ -19,7 +19,37 @@
 // it, so anyone can tell which build a flashed box is running. Minor for
 // notable features, patch for small tweaks/fixes.
 #define FIRMWARE_NAME    "ESP Print Server"
-#define FIRMWARE_VERSION "2.4.5"     // 2.4.5: the 2.4.4 drain stage
+#define FIRMWARE_VERSION "2.4.6"     // 2.4.6: RAW 9100 idle-timeout FIX -
+                                    //      the 2.4.5 branch called
+                                    //      endJob(i, true) = CANCEL: every
+                                    //      socket print from a PC (Windows
+                                    //      holds the 9100 connection open
+                                    //      waiting for the server to close,
+                                    //      JetDirect semantics) was silently
+                                    //      DISCARDED after the 30 s idle gap
+                                    //      - q=0, printed 0, spool back to
+                                    //      the empty floor; the user's field
+                                    //      log. Now the timeout FINALIZES
+                                    //      the spooled job (endJob(false)):
+                                    //      the data is complete on disk and
+                                    //      prints. "Печатано байт" resets at
+                                    //      every job boundary (was a
+                                    //      lifetime total across jobs - the
+                                    //      36641 field-report number carried
+                                    //      earlier jobs). Printer naming
+                                    //      un-confused (user decision): ONE
+                                    //      name "ESP32 WiFi_to_LPT" for
+                                    //      both advertised services, the
+                                    //      "(IPP)"/"(socket)" suffixes and
+                                    //      per-service mDNS instance-name
+                                    //      code dropped - two protocols,
+                                    //      one printer, one name; the web
+                                    //      title no longer says "(IPP)".
+                                    //      Dead code removed (legacy
+                                    //      blocking writeByte path and its
+                                    //      feedByteToLpt wrapper, cleanupStale,
+                                    //      unused getters/config defines).
+                                    // 2.4.5: the 2.4.4 drain stage
                                     //      "completed" PWG jobs on a
                                     //      TIME-SLICE boundary (n==512)
                                     //      with the ring empty and the
@@ -152,14 +182,22 @@
 
 // ---------------------------------------------------------------- Hostname / names (generic, model-agnostic)
 #define HOST_NAME_PREFIX  "ESPPrint"   // hostname/mDNS prefix; full: ESPPrint-XXXX.local
-// Two advertised endpoints, two DISTINGUISHABLE names (user request, 2.4.0):
-// Android lists both _ipp._tcp and _pdl-datastream._tcp as candidate
-// printers, and with identical instance names the list shows two entries
-// nobody can tell apart. Name shape follows the user's wording
-// ("ESP32 WiFi_to_LPT") with the transport the entry actually speaks.
-#define PRINTER_NAME        "ESP32 WiFi_to_LPT (IPP)"       // _ipp._tcp instance / IPP printer-name
-#define PRINTER_NAME_SOCKET "ESP32 WiFi_to_LPT (socket)"    // _pdl-datastream._tcp instance
-#define PRINTER_INFO        "ESP32 WiFi_to_LPT print server"// IPP printer-info (shared description)
+// ONE printer, ONE name (2.4.6, user decision): the box advertises two
+// PROTOCOLS (_ipp._tcp for Android/CUPS printing and _pdl-datastream._tcp
+// for the raw 9100 socket), but they are two DOORS into the same physical
+// printer - not two printers. The 2.4.x "(IPP)"/"(socket)" suffixes came
+// from a misunderstanding (the user's phone showed two same-named entries
+// during a glitch and the suffixes were asked for to tell them apart);
+// they complicated the code (per-service mDNS instance names via the raw
+// IDF API, because the Arduino wrapper can only set one global instance)
+// and muddied the naming: the WEB page title also said "(IPP)" although
+// the web panel has nothing to do with the IPP protocol. Both services
+// now advertise PRINTER_NAME verbatim; Android keys entries by service
+// TYPE (_ipp vs _pdl-datastream), not by instance name, so the two rows
+// in its printer list are still distinguishable - and both resolve to
+// the same box and the same LPT port either way.
+#define PRINTER_NAME        "ESP32 WiFi_to_LPT"             // _ipp/_pdl-datastream instance + IPP printer-name
+#define PRINTER_INFO        "ESP32 WiFi_to_LPT print server"// IPP printer-info (description)
 #define AP_SSID_PREFIX    "ESPPrintServer-"    // + chip id suffix
 
 // ---------------------------------------------------------------- LPT pins (Centronics / DB25)
@@ -190,9 +228,8 @@
 #define PIN_LPT_SELECTIN  39   // DB25 pin 17, output, must be LOW for printer to accept data
 #define PIN_LPT_AUTOFD    40   // DB25 pin 14, output, LOW = auto linefeed (unused, tied high)
 
-// Detect optionality: if a status pin reads floating we cannot trust it.
-// We sample at boot and remember which lines are actually connected.
-#define LPT_STATUS_LINES_OPTIONAL 1
+// Status-line detection is built into ParallelPort::begin()/poll() (the
+// self-healing wiredMask): nothing to configure here.
 
 // ---------------------------------------------------------------- OLED (I2C)
 #define PIN_OLED_SDA      8
@@ -223,8 +260,6 @@
 // ---------------------------------------------------------------- Timings (microseconds) - IEEE 1284 compatibility mode
 #define T_DS_SETUP_US     1    // data setup before STROBE falling (>=0.5 us)
 #define T_STROBE_LOW_US   2    // STROBE low pulse width (>=0.5 us, typ 1..5)
-#define T_STROBE_HI_WAIT  1    // data hold after STROBE rising (>=0.5 us)
-#define LPT_BUSY_TIMEOUT_MS 120000UL // hard cap while printer is busy (page feed)
 #define LPT_BYTE_BUDGET_MS    20UL // per-byte write budget in the non-blocking
                                     // engine (2.4.2): a busy printer holds the
                                     // engine for at most this long per byte,
@@ -258,10 +293,13 @@
                                      // данных" screen in half a minute instead
                                      // of the 2.4.4 five minutes (field report:
                                      // "endless upload" for a one-character
-                                     // page, user rebooted the box). A healthy
-                                     // stream never pauses 30 s mid-send; a
-                                     // crashed/half-open sender gets dropped.
-#define LPD_PORT          515    // RFC 1179 Line Printer Daemon
+                                     // page, user rebooted the box). The job is
+                                     // then FINALIZED (2.4.6: it was cancelled
+                                     // here - every PC socket print died
+                                     // silently); a healthy stream never
+                                     // pauses 30 s mid-send. A crashed/half-
+                                     // open sender's partial job finalizes too -
+                                     // preferable to killing every Windows print.
 #define AP_PASSWORD       ""     // open AP by default; set via web panel
 #define WIFI_STA_TIMEOUT_MS 20000UL
 #define SCAN_TIMEOUT_MS     15000UL  // /scan watchdog: a stuck async scan must not
@@ -270,8 +308,6 @@
                                      // (self-heal when the router comes back)
 #define AP_RETRY_TIMEOUT_MS 10000UL  // give each background retry this long before
                                      // returning the radio to clean AP duty
-#define MDNS_TTL          120
-
 // ---------------------------------------------------------------- OTA web update (/update page)
 // POST /update streams the uploaded .bin straight into the idle OTA slot
 // (app0/app1, 4 MB each - see partitions-16mb.csv) and reboots. The FIRST
@@ -287,8 +323,11 @@
 
 // ---------------------------------------------------------------- Print queue (LittleFS)
 #define QUEUE_FILES_PREFIX "/q/"             // directory for spooled jobs
-#define QUEUE_MAX_JOBS     32                // max jobs kept on flash
 #define QUEUE_FREE_MARGIN  (256 * 1024)      // stop accepting below this free space
+// The spool partition (storage, see partitions-16mb.csv): 0x7E0000 = 7936 KiB.
+// Shown as "занято из N КБ" on the web panel so the usage row reads as a
+// share of a known capacity, not a bare growing number.
+#define LITTLEFS_TOTAL     0x7E0000UL
 
 // ---------------------------------------------------------------- Raster pipeline
 #define DEFAULT_DPI        300
@@ -301,11 +340,8 @@
 // hdrW above MAX_RASTER_WIDTH (e.g. 600dpi pages) is refused with
 // "line too wide": the spool only advertises 300 dpi anyway.
 #define MAX_RASTER_WIDTH   (DEFAULT_DPI * 17 / 2)   // 8.5in at 300dpi = 2550
-#define PSRAM_CHUNK        (1024 * 1024)
 
 // ---------------------------------------------------------------- Misc
-#define STATUS_POLL_MS     250    // LPT status lines polling period
 #define OLED_UPDATE_MS     250    // OLED refresh period
 #define OLED_ERROR_SHOW_MS 10000  // transient error banner (line 2) lifetime;
                                   // line 1 (network) must not stay hidden long
-#define REBOOT_ON_ERROR_DELAY_MS 30000

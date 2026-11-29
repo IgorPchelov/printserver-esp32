@@ -46,6 +46,7 @@ public:
   const char* c_str() const { return s.c_str(); }
   unsigned int length() const { return (unsigned int)s.size(); }
   char charAt(unsigned int i) const { return i < s.size() ? s[i] : 0; }
+  char operator[](unsigned int i) const { return i < s.size() ? s[i] : 0; }
   void reserve(unsigned int) {}
   String substring(unsigned a, unsigned b) const { return String(s.substr(a, b - a)); }
   String substring(unsigned a) const { return String(s.substr(a)); }
@@ -108,6 +109,7 @@ class EspClass {
 public:
   uint64_t getEfuseMac() { return 0x1122334455667788ULL; }
   uint32_t getFreeHeap() { return 300000; }
+  void restart() {}
 };
 extern EspClass ESP;
 EOF
@@ -133,12 +135,30 @@ public:
   uint16_t getUTF8Width(const char* str) { return (uint16_t)(strlen(str) * 6); }
   void drawUTF8(int16_t, int16_t, const char*) {}
   void drawVLine(uint16_t, uint16_t, uint16_t) {}
+  void drawHLine(uint16_t, uint16_t, uint16_t) {}
+  void drawBox(uint16_t, uint16_t, uint16_t, uint16_t) {}
+  void drawFrame(uint16_t, uint16_t, uint16_t, uint16_t) {}
   void drawXBMP(int16_t, int16_t, uint16_t, uint16_t, const uint8_t[]) {}
 };
 class U8G2_SSD1306_128X32_UNIVISION_F_HW_I2C : public U8G2 {
 public:
   U8G2_SSD1306_128X32_UNIVISION_F_HW_I2C(int, int, int, int) {}
 };
+EOF
+
+cat > "$OUT/fake/Update.h" <<'EOF'
+// minimal OTA Update stub: only the calls printserver.ino makes
+#pragma once
+#include <Arduino.h>
+class UpdateClass {
+public:
+  bool begin(size_t) { return true; }
+  size_t write(const uint8_t*, size_t n) { return n; }
+  bool end(bool) { return true; }
+  void abort() {}
+  const char* errorString() const { return ""; }
+};
+extern UpdateClass Update;
 EOF
 
 cat > "$OUT/fake/esp_wifi.h" <<'EOF'
@@ -206,6 +226,7 @@ public:
   bool softAP(const char*, const char*) { return true; }
   bool softAPdisconnect(bool) { return true; }
   void persistent(bool) {}
+  void setSleep(bool) {}
   int16_t scanNetworks(bool) { return 0; }
   // full ESP32 signature: async, show_hidden, passive, max_ms_per_chan,
   // ... (defaults for the rest)

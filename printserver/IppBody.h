@@ -51,10 +51,6 @@ public:
   virtual void  pump() = 0;
 };
 
-// Little helper for "wait for >= n readable (or timeout/peer-death)":
-// returns false if the wait gave up (caller treats as truncated).
-bool waitAvail(BodySource& s, size_t n, uint32_t deadlineMs, uint32_t nowMs);
-
 // The byte-stream view over both framings. Usage:
 //   Body src(...);  Framing f = detect(headers);
 //   BodyStream bs(src, f, contentLength, idleTimeoutMs);

@@ -10,19 +10,6 @@
 
 namespace ipp {
 
-// millis() is Arduino; keep transport logic free of it: the caller passes
-// a deadline and the current time, or (in tests) whatever clock it wants.
-bool waitAvail(BodySource& s, size_t n, uint32_t deadlineMs, uint32_t nowMs) {
-  while ((size_t)s.available() < n) {
-    if (nowMs >= deadlineMs) return false;
-    if (!s.connected()) return false;
-    s.pump();
-    // tests advance their virtual clock in pump(); the box passes a
-    // millisecond deadline captured at call time, so the caller loops
-  }
-  return true;
-}
-
 BodyStream::BodyStream(BodySource& src, Framing f, long contentLength, uint32_t idleTimeoutMs)
     : src_(src), f_(f), remaining_(contentLength), idleTimeoutMs_(idleTimeoutMs) {
   if (f_ == Framing::UNKNOWN) err_ = true;

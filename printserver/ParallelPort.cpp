@@ -99,7 +99,6 @@ LptStatus ParallelPort::rawStatus() {
   bool pe   = lineWired(W_PE)     && (digitalRead(PIN_LPT_PE)     == HIGH);
   bool sel  = lineWired(W_SELECT) && (digitalRead(PIN_LPT_SELECT) == HIGH);
   bool busy = lineWired(W_BUSY)   && (digitalRead(PIN_LPT_BUSY)   == HIGH);
-  lastBusy = busy; lastPe = pe; lastSelect = sel; lastError = err;
   if (err)            return LptStatus::ERROR_STATE;
   if (pe)             return LptStatus::PAPER_OUT;
   if (!sel)           return LptStatus::OFFLINE;
@@ -114,12 +113,6 @@ bool ParallelPort::isAccepting() {
       && digitalRead(PIN_LPT_PE)     == LOW;
 }
 
-bool ParallelPort::ackSeen() {
-  bool f = ackFlag;
-  ackFlag = false;
-  return f;
-}
-
 void ParallelPort::resetPrinter() {
   digitalWrite(PIN_LPT_INIT, LOW);
   delayMicroseconds(100);            // printer needs >= 50 us (IEEE 1284)
@@ -127,67 +120,15 @@ void ParallelPort::resetPrinter() {
   delay(10);                          // printer re-initialises its I/F
 }
 
-bool ParallelPort::writeByte(uint8_t b, uint32_t timeoutMs) {
-  uint32_t start = millis();
-
-  // wait for ready (BUSY low, not error/paper-out/offline)
-  // selLow timing: SELECT low for a sustained second means the printer is
-  // deselected (powered off / offline button / nothing wired to the port).
-  // It will not take this byte - waiting the full BUSY timeout (120 s,
-  // meant for page-feed busy) froze the whole box, web UI included, for
-  // two minutes per job. Fail fast instead; the caller drops the job with
-  // an honest "нет ответа LPT". A wired printer that merely blips SELECT
-  // (mode negotiation) never trips a full second.
-  bool selLow = false;
-  uint32_t selLowSince = 0;
-  while (!isAccepting()) {
-    if (millis() - start > timeoutMs) return false;
-    if (digitalRead(PIN_LPT_ERROR) == LOW || digitalRead(PIN_LPT_PE) == HIGH) return false;
-    if (digitalRead(PIN_LPT_SELECT) == HIGH) {
-      selLow = false;
-    } else if (!selLow) {
-      selLow = true; selLowSince = millis();
-    } else if (millis() - selLowSince >= 1000) {
-      return false;                      // deselected: never going to accept
-    }
-    delayMicroseconds(20);
-  }
-
-  // put data on the bus, respect setup time
-  for (int i = 0; i < 8; i++) digitalWrite(DATA_PINS[i], (b >> i) & 1);
-  delayMicroseconds(T_DS_SETUP_US);
-
-  // STROBE low pulse
-  digitalWrite(PIN_LPT_STROBE, LOW);
-  delayMicroseconds(T_STROBE_LOW_US);
-  digitalWrite(PIN_LPT_STROBE, HIGH);
-
-  // The printer raises BUSY within ~0.5 us of accepting; it clears BUSY and
-  // pulses ACK when the byte is stored. Wait for BUSY to *fall back* (or
-  // ACK pulse) so the next writeByte cannot overrun the printer's buffer.
-  uint32_t tAccept = millis();
-  bool sawBusy = false;
-  while (true) {
-    bool busy = digitalRead(PIN_LPT_BUSY) == HIGH;
-    if (busy) sawBusy = true;
-    if (digitalRead(PIN_LPT_ACK) == LOW) ackFlag = true;   // ACK is a low pulse; sample-level detect
-    if (sawBusy && !busy) break;                            // BUSY rose and fell: accepted
-    if (!sawBusy && digitalRead(PIN_LPT_ACK) == LOW) break; // very fast printer: ACK already
-    if (millis() - tAccept > T_ACCEPT_MS) break;             // printers pulse BUSY per byte
-    // idle-line short-circuit (see writeByteBudget): a sink that latched
-    // neither BUSY nor ACK will never accept - do not burn the window
-    if (millis() - tAccept > 1 && !sawBusy && !ackFlag) break;
-    if (millis() - start > timeoutMs) return false;
-  }
-  return true;
-}
-
-// Budget write (2.4.2): same transfer as writeByte, but when the printer
-// stays busy for the whole budget it returns TIMEOUT *without strobing* -
-// the caller retries the same byte after servicing the panel (web, mDNS,
-// OLED, LED). This is what keeps loop() responsive during long page-feed
-// busy periods and, on a hung-BUSY emulator, turns a two-minute total
-// freeze into "printing, but no data goes out" with the web UI alive.
+// Budget write (2.4.2): the ONLY byte transfer this firmware uses. When the
+// printer stays busy for the whole budget it returns TIMEOUT *without
+// strobing* - the caller retries the same byte after servicing the panel
+// (web, mDNS, OLED, LED). This is what keeps loop() responsive during long
+// page-feed busy periods and, on a hung-BUSY emulator, turns a two-minute
+// total freeze into "printing, but no data goes out" with the web UI alive.
+// (The 2.4.1-and-earlier blocking writeByte() twin was removed in 2.4.6:
+// after the non-blocking engine landed, no caller remained - only the
+// dead feedByteToLpt() wrapper in printserver.ino referenced it.)
 ParallelPort::WriteResult ParallelPort::writeByteBudget(uint8_t b, uint32_t budgetMs) {
   uint32_t start = millis();
   bool selLow = false;
@@ -224,16 +165,17 @@ ParallelPort::WriteResult ParallelPort::writeByteBudget(uint8_t b, uint32_t budg
   // A port that DID handshake once keeps the full window for later bytes.
   uint32_t tAccept = millis();
   bool sawBusy = false;
+  bool ackSeen = false;                   // ACK is a low pulse; sample-level detect
   while (true) {
     bool busy = digitalRead(PIN_LPT_BUSY) == HIGH;
     if (busy) sawBusy = true;
-    if (digitalRead(PIN_LPT_ACK) == LOW) ackFlag = true;
+    if (digitalRead(PIN_LPT_ACK) == LOW) ackSeen = true;
     if (sawBusy && !busy) break;                            // BUSY rose and fell: accepted
     if (!sawBusy && digitalRead(PIN_LPT_ACK) == LOW) break; // very fast printer: ACK already
     if (millis() - tAccept > T_ACCEPT_MS) break;
     // interface never reacted so far: an idle-line sink will never accept;
     // do not burn the acceptance window on it every byte
-    if (millis() - tAccept > 1 && !sawBusy && !ackFlag) break;
+    if (millis() - tAccept > 1 && !sawBusy && !ackSeen) break;
   }
   return WriteResult::OK;
 }

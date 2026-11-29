@@ -19,18 +19,25 @@
 // Versioning convention (user request): EVERY change to the firmware bumps
 // FIRMWARE_VERSION in config.h (minor for notable features, patch for small
 // tweaks/fixes) - that is what makes this row able to tell builds apart.
+// Row wording (2.4.6, user questions "what do these numbers MEAN?"):
+//   - "Печатано байт"  = bytes of the CURRENT job fed to LPT so far
+//     (resets at every job boundary; grows while a page prints)
+//   - "Занято во флэше" = whole-partition LittleFS usage, not queue payload:
+//     metadata + spool files, 4 KiB block granularity (the ~16 KiB floor
+//     on an empty box is the filesystem's own metadata). A share row shows
+//     usage / total so the number reads as "how full", not a bare size.
 inline String indexStatusTable(const char* status, const String& netInfo,
                                int pending, unsigned long printed,
                                unsigned long used, const char* version) {
-  return String("<table><tr><th>Версия прошивки</th><td>") + version
+  return String("<style>.hint{color:#666;font-size:.9em;font-weight:normal}</style>"
+       "<table><tr><th>Версия прошивки</th><td>") + version
        + "</td></tr><tr><th>Состояние</th><td>" + status
        + "</td></tr><tr><th>Сеть</th><td>" + netInfo
        + "</td></tr><tr><th>Заданий в очереди</th><td>" + String(pending)
        + "</td></tr><tr><th>Печатано байт</th><td>" + String(printed)
-       // NB: 'used' is LittleFS.usedBytes() = whole-partition usage (metadata
-       // + spool, 4 KiB block granularity, ~16 KiB floor even when empty),
-       // so the label says "занято" (usage), not "очередь" (queue payload).
-       + "</td></tr><tr><th>Занято во флэше (spool)</th><td>" + String(used) + " Б"
+       + " <span class=hint>(текущее задание)</span>"
+       + "</td></tr><tr><th>Флэш spool (занято из "
+       + String((unsigned)(LITTLEFS_TOTAL / 1024)) + " КБ)</th><td>" + String(used) + " Б"
        + "</td></tr></table>";
 }
 
