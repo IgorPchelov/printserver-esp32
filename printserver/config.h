@@ -19,7 +19,12 @@
 // it, so anyone can tell which build a flashed box is running. Minor for
 // notable features, patch for small tweaks/fixes.
 #define FIRMWARE_NAME    "ESP Print Server"
-#define FIRMWARE_VERSION "2.4.12"
+#define FIRMWARE_VERSION "2.4.13"
+// 2.4.13: onboard RGB dimmer (user request "чуть меньше"): StatusLed::raw()
+// now scales WS2812 channels /4 (~25%) instead of /3 (~33%) - the DevKitC-1
+// diffused LED still reads its blink patterns in daylight but the steady
+// green CONNECTED no longer lights up a dark room. One-line change, no
+// behaviour otherwise.
 // 2.4.12: the 2.4.11 disk-full guard ran freeBytes() (a full LittleFS
 // walk over flash) on EVERY writeByte() call - and the raw socket pump fed
 // bytes one by one, so a 512-byte chunk paid 512 filesystem walks. The

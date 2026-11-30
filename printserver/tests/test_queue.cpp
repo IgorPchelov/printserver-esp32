@@ -439,7 +439,12 @@ int main() {
     PrintQueue q;
     q.begin();
     CHECK(q.startJob(0), "engine cycle: writer opens");
-    for (size_t i = 0; i < doc.size(); i++) q.writeByte(0, doc[i]);
+    q.write(0, doc.data(), doc.size());   // 2.4.12: chunked write is the
+                                           // only write path left (writeByte
+                                           // deleted from PrintQueue); the
+                                           // engine-cycle test feeds the
+                                           // document in ONE chunk, matching
+                                           // the raw-pump call shape
     q.markFormat(0, true);
     CHECK(q.endJob(0, false), "engine cycle: job finalized");
     size_t usedWithJob = q.usedBytes();      // fs usage WITH the spool file

@@ -77,8 +77,11 @@ void StatusLed::tick() {
 }
 
 void StatusLed::raw(uint8_t r, uint8_t g, uint8_t b) {
-  // Scale down: full 255 is eye-burning on a bare WS2812; ~33% is plenty
-  // visible and keeps the 5 V rail quiet during long prints.
-  if (PIN_LED_RGB != 255) neopixelWrite(PIN_LED_RGB, r / 3, g / 3, b / 3);
+  // Scale down: full 255 is eye-burning on a bare WS2812; ~25% is plenty
+  // visible and keeps the 5 V rail quiet during long prints. 2.4.13: /3
+  // (33%) still read as too bright on the DevKitC-1 diffused RGB - user
+  // request "чуть меньше". /4 keeps blink patterns distinct in daylight
+  // while the steady green no longer lights up a dark room.
+  if (PIN_LED_RGB != 255) neopixelWrite(PIN_LED_RGB, r / 4, g / 4, b / 4);
   if (PIN_LED_WIFI != 255) digitalWrite(PIN_LED_WIFI, (r | g | b) ? HIGH : LOW);
 }
