@@ -6,6 +6,7 @@
 #include "StatusDisplay.h"
 #include "ParallelPort.h"
 #include "NetService.h"      // joiningSsid(), isForcedAp(): wifi state the OLED shows
+#include "WebPages.h"        // fmtBytes(): the same Б/КБ/МБ units as the web panel
 
 // Triangle-wave scroll offset for a line wider than the 128 px viewport.
 // One period = 2*span half-steps: sweep left to -span (= -(w-128) minus a
@@ -20,6 +21,24 @@ int16_t StatusDisplay::scrollShift(uint16_t w, uint32_t frame) {
   uint32_t t = (frame / 2) % (2 * span);
   int16_t shift = (t < span) ? (int16_t)t : (int16_t)(2 * span - t);
   return -shift;
+}
+
+// 2.4.15: pure wording helper for line 2 - see the header. Kept next to
+// scrollShift (same host-test discipline): the exact strings users quote
+// ("Печать 13%", "Загрузка 1.2 из 3 МБ") are pinned by test_scroll.cpp,
+// so a rewording that survives a test run is a deliberate decision, not
+// an accident of refactoring.
+String StatusDisplay::progressText(bool printing, unsigned long done, unsigned long total) {
+  if (!printing) {
+    return total ? "Загрузка " + fmtBytes(done) + " из " + fmtBytes(total)
+                 : "Загрузка " + fmtBytes(done) + "...";
+  }
+  if (!total) return "Печать " + fmtBytes(done);
+  unsigned pct = (unsigned)((done * 100UL) / total);
+  if (pct > 999) pct = 999;                       // PWG->PCL inflation cap
+  char buf[24];
+  snprintf(buf, sizeof(buf), "Печать %u%%", pct);
+  return String(buf);
 }
 
 void StatusDisplay::begin() {
@@ -121,12 +140,22 @@ void StatusDisplay::render() {
   } else if (state == UiState::AP_MODE) {
     line2 = NetService::isForcedAp() ? "настройка" : "сеть не найдена";   // why we are in AP mode
   } else if (state == UiState::RECEIVING) {
-    line2 = "Загрузка данных";                     // d)
+    // 2.4.15 (user request): the OLED shows what the web badge has shown
+    // since 2.4.7 - a bare "Загрузка данных" read as "nothing happens"
+    // while a multi-MB job dripped in for minutes. Wording lives in
+    // progressText() (host-pinned); values are pushed by loop().
+    line2 = progressText(false, recvDone, recvTotal);                  // d)
   } else if (state == UiState::PRINTING) {
-    line2 = (effective == LptStatus::PAPER_OUT || effective == LptStatus::ERROR_STATE ||
-             effective == LptStatus::OFFLINE)
-              ? String(lptStatusName(effective))   // operator must intervene
-              : "печать...";                       // e) (OFFLINE = paused, waiting for the printer)
+    // 2.4.15 (user request): "Печать 13%" mirrors the web row. The
+    // per-printer status texts (paper out / error / offline) WIN over the
+    // fraction - the operator needs the reason, not the progress, when
+    // they must intervene. (OFFLINE = paused, waiting for the printer.)
+    if (printerProblem || effective == LptStatus::PAPER_OUT ||
+        effective == LptStatus::ERROR_STATE || effective == LptStatus::OFFLINE) {
+      line2 = String(lptStatusName(effective));    // operator must act   // e)
+    } else {
+      line2 = progressText(true, printDone, printTotal);
+    }
   } else if (effective == LptStatus::PAPER_OUT || effective == LptStatus::ERROR_STATE) {
     line2 = lptStatusName(effective);              // f) "нет бумаги" / "ошибка принтера"
   } else if (effective == LptStatus::OFFLINE || effective == LptStatus::UNKNOWN) {

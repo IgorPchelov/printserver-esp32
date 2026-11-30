@@ -9,8 +9,14 @@
  *                              unknown, e.g. blank first-boot config)
  *   b) "сеть не найдена"       why we are in access-point mode
  *   c) "готов"                 connected + printer online
- *   d) "Загрузка данных"       while receiving a print job
- *   e) "печать..."             while feeding bytes to the printer
+ *   d) "Загрузка А из Б"     while receiving a print job (А = bytes in,
+ *                              Б = promised total when the transport
+ *                              announced one - IPP Content-Length; raw
+ *                              9100 announces nothing and the line reads
+ *                              "Загрузка А...")          (2.4.15)
+ *   e) "Печать NN%"          while feeding bytes to the printer (unknown
+ *                              total degrades to "Печать А"; the paper-
+ *                              out/error/offline texts still win) (2.4.15)
  *   f) "нет бумаги"            when PE is asserted
  *   g) "ошибка принтера"       LPT ERROR asserted (transient errors like
  *                              "ошибка LPT"/"ошибка PWG" also land here and
@@ -50,12 +56,36 @@ public:
   // - "не напечаталось, а в очереди что-то висит" was invisible on the
   // OLED until now. Updated from loop() every panel pass; 0 hides it.
   void setQueuedJobs(int n) { queuedJobs = n; }
+  // ---- live progress on line 2 (2.4.15, user request) ----
+  // "Печать 13%" / "Загрузка 1.2 из 3 МБ" (user examples). The web panel
+  // has shown exactly these numbers for releases; now the OLED mirrors
+  // them so the box does not just say "печать..." while a multi-minute
+  // job runs. Progress is PUSHED from loop() every pass (cheap: two int
+  // copies); a total of 0 means "unknown" and the line falls back to the
+  // bare running count. setPrinterProblem() lets the per-printer status
+  // text ("нет бумаги") win over the percent line - the operator needs
+  // the reason, not the fraction, when intervention is required.
+  void setPrintProgress(unsigned long done, unsigned long total) {
+    if (printDone != done || printTotal != total) dirty = true;
+    printDone = done; printTotal = total;
+  }
+  void setRecvProgress(unsigned long done, unsigned long total) {
+    if (recvDone != done || recvTotal != total) dirty = true;
+    recvDone = done; recvTotal = total;
+  }
+  void setPrinterProblem(bool p) { printerProblem = p; }
   void tick();                       // periodic refresh, animations
 
   // Horizontal draw offset for a line wider than the 128 px viewport.
   // Pure function (host-testable, see tests/test_scroll.cpp): a triangle
   // wave that sweeps left to -(w-128)-16, dwells, and sweeps back.
   static int16_t scrollShift(uint16_t w, uint32_t frame);
+  // Line-2 progress wording (2.4.15, host-testable the same way):
+  // printing=true -> "Печать NN%" ("Печать А" when total is unknown - a
+  // raw job announces no size; PWG inflation capped at 999%); printing=
+  // false -> "Загрузка А из Б" when the transport promised a total (IPP
+  // Content-Length), else "Загрузка А...". Values are fmtBytes()-unit'ed.
+  static String progressText(bool printing, unsigned long done, unsigned long total);
 private:
   U8G2_SSD1306_128X32_UNIVISION_F_HW_I2C* u8g2 = nullptr;
   UiState state = UiState::BOOT;
@@ -68,6 +98,11 @@ private:
   // ever finished its sweep (see scrollShift in the .cpp).
   uint32_t animFrame = 0;
   int queuedJobs = 0;                // spool depth (setQueuedJobs), drawn top-right
+  // live progress (2.4.15): pushed by loop() every pass, rendered by
+  // render() into line 2 - see setPrintProgress()/setRecvProgress()
+  unsigned long printDone = 0, printTotal = 0;
+  unsigned long recvDone = 0, recvTotal = 0;
+  bool printerProblem = false;       // paper-out/error beats the percent line
   bool dirty = true;
   void render();
 };

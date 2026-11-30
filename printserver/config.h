@@ -19,7 +19,19 @@
 // it, so anyone can tell which build a flashed box is running. Minor for
 // notable features, patch for small tweaks/fixes.
 #define FIRMWARE_NAME    "ESP Print Server"
-#define FIRMWARE_VERSION "2.4.13"
+#define FIRMWARE_VERSION "2.4.15"
+// 2.4.15: OLED progress lines (user request): "Печать NN%" while the
+// engine feeds the printer (unknown total -> the honest fed-byte count;
+// paper-out/error/offline texts still win), "Загрузка А из Б" while a job
+// arrives when the transport promised its size (IPP Content-Length; raw
+// 9100 announces nothing -> "Загрузка А..."). The wording lives in the
+// host-pinned StatusDisplay::progressText() next to scrollShift().
+// 2.4.14: LittleFS now mounts by the real partition label "storage" - the
+// default-label begin(true) hunted a "spiffs"-labeled slice, found none and
+// silently left the FS unmounted (2.4.13 field report: "File system is not
+// mounted" spam ~every 7 ms, spool dead). First boot with 2.4.14 formats the
+// blank storage slice and mounts it; mount failure now logs an explicit
+// error line instead of failing silently.
 // 2.4.13: onboard RGB dimmer (user request "чуть меньше"): StatusLed::raw()
 // now scales WS2812 channels /4 (~25%) instead of /3 (~33%) - the DevKitC-1
 // diffused LED still reads its blink patterns in daylight but the steady

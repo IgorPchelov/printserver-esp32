@@ -16,6 +16,7 @@
 static int fails = 0;
 static void ok(const char* m) { printf("ok:   %s\n", m); }
 static void bad(const char* m) { printf("FAIL: %s\n", m); fails++; }
+#define CHECK(cond, msg) (cond) ? ok(msg) : bad(msg)
 
 // walk one full cycle of a given width, checking trajectory invariants
 static void walkCycle(uint16_t w, const char* label) {
@@ -72,6 +73,27 @@ int main() {
   char msg[96];
   snprintf(msg, sizeof(msg), "1000 px line: peak -(w-128)-16 = %d reached", -(int)span);
   (StatusDisplay::scrollShift(W, 2 * span) == -(int)span) ? ok(msg) : bad(msg);
+
+  // 5) progress line 2 wording (2.4.15, user request "Печать 13%"): the
+  //    wording lives in a pure static helper (like scrollShift) so the
+  //    host can pin it. PRINTING: percent only with a known total; PWG
+  //    inflation capped at 999; unknown total quotes the bare count.
+  //    RECEIVING: "Загрузка А из Б" with a promised total, "Загрузка А..."
+  //    without (raw 9100 announces nothing).
+  CHECK(StatusDisplay::progressText(true, 130, 1000) == "Печать 13%",
+        "print 13% exact wording");
+  CHECK(StatusDisplay::progressText(true, 0, 0) == "Печать 0 Б",
+        "print unknown total: bare count");
+  CHECK(StatusDisplay::progressText(true, 3100000, 310000) == "Печать 999%",
+        "print PWG inflation capped at 999%");
+  CHECK(StatusDisplay::progressText(true, 1000, 1000) == "Печать 100%",
+        "print 100% exact");
+  CHECK(StatusDisplay::progressText(false, 1200000, 3000000) == "Загрузка 1.1 МБ из 2.8 МБ",
+        "recv known total: A of B in MB");
+  CHECK(StatusDisplay::progressText(false, 0, 0) == "Загрузка 0 Б...",
+        "recv unknown total: running count");
+  CHECK(StatusDisplay::progressText(false, 503773, 0) == "Загрузка 491 КБ...",
+        "recv unknown total: КБ formatting");
 
   return fails ? 1 : 0;
 }

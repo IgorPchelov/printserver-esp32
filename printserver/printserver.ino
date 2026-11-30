@@ -158,6 +158,13 @@ bool rawDead[MAX_RAW_CLIENTS] = {false};
 // jobs sequentially anyway; a second concurrent sender would show a merged
 // count - honest enough for a progress indicator.
 uint32_t recvBytes = 0;
+// 2.4.15: the TOTAL the receiving line can promise ("Загрузка А из Б").
+// IPP announces it up front (Content-Length of the whole HTTP body); the
+// spool loop sets it once at start from the BodyStream stats so the OLED
+// line reads "Загрузка 1.2 из 3 МБ" from the first second. A raw 9100
+// socket announces nothing - stays 0 and the line degrades to the honest
+// running count ("Загрузка 503 КБ..."). Cleared when the job finalizes.
+uint32_t recvTotal = 0;
 // 2.4.11: FROZEN numerator for a finished PWG job. At completion the
 // engine used to drop pwgActive first, so the panel/badge/[dbg] numerator
 // flipped from the INPUT position (pwg.inputFed(), <= the job size) to the
@@ -1277,6 +1284,18 @@ void handleIpp(WiFiClient c) {
       {
         queue.markFormat(slot, isPwg);
         recvBytes = 0;                  // fresh progress counter (2.4.7)
+        // 2.4.15: LENGTH-framed bodies promise their exact size - the OLED
+        // "Загрузка А из Б" line gets a real Б. Chunked framing promises
+        // nothing (the terminal chunk has not arrived), so it keeps 0 and
+        // the line stays the honest running count. bs already consumed the
+        // IPP header + attribute groups by here: those bytes belong to the
+        // SAME body, so the total is the whole Content-Length and the
+        // numerator starts at the bytes the attribute walk already ate
+        // (bs.stats().bodyBytes) - the fraction stays honest end-to-end.
+        recvTotal = (framing == ipp::Framing::LENGTH && contentLength > 0)
+                      ? (uint32_t)contentLength : 0;
+        uint32_t hdrAte = (uint32_t)bs.stats().bodyBytes;
+        recvBytes = hdrAte;              // numerator starts where bs is now
         uint8_t buf[1024];
         size_t spoolBytes = 0;        // bytes actually stored (for the log line)
         int r;
@@ -1291,10 +1310,11 @@ void handleIpp(WiFiClient c) {
           if (r < 0) { truncated = true; break; }
           queue.write(slot, buf, (size_t)r);
           if (queue.writerFailed(slot)) { full = true; break; }
-          spoolBytes += (size_t)r;
-          recvBytes = (uint32_t)spoolBytes;   // badge/[dbg] pulse while spooling
+        spoolBytes += (size_t)r;
+        recvBytes = hdrAte + (uint32_t)spoolBytes;   // badge/[dbg]/OLED pulse while spooling
         }
         if (full) logln("[ipp] спул переполнен: задание отброшено (не влезло во флэш)");
+        recvTotal = 0;                  // 2.4.15: finalize clears the promise;
         uint32_t jid = queue.jobId(slot);    // 0 after endJob - capture first
         stored = queue.endJob(slot, truncated || full);
         rawActive[slot] = false;
@@ -1358,7 +1378,15 @@ void setup() {
   led.begin();                            // status LED mirrors the OLED from now on
   pinMode(PIN_BTN, INPUT_PULLUP);         // BOOT button: hold = configuration AP
 
-  LittleFS.begin(true);
+  // 2.4.14: explicit "storage" label. begin(true) with no label looks for a
+  // "spiffs"-labeled partition, the partition table here names the data
+  // slice "storage" -> ESP_ERR_NOT_FOUND, no format, no mount, and every
+  // queue open() then errors "File system is not mounted" ~every 7 ms
+  // (2.4.13 field report). With the right label the first boot formats
+  // the blank slice and mounts it for real.
+  if (!LittleFS.begin(true, "/littlefs", 10, "storage")) {
+    logf("[q] LittleFS mount FAILED: check the partition label\n");
+  }
   fsTotal = LittleFS.totalBytes();       // real mounted size (2.4.8): the web
                                          // "Спул ... из N" hint and the boot
                                          // line state the ACTUAL partition,
@@ -1459,6 +1487,18 @@ void loop() {
   // "and there are N more jobs waiting". Cheap: an int copy, the digit
   // only redraws on the OLED_UPDATE_MS cadence.
   display.setQueuedJobs(queue.pendingCount());
+  // 2.4.15 (user request): live progress on the OLED, mirroring the web
+  // badge/row. PRINTING: "Печать NN%" (or fed bytes when the total is
+  // unknown); RECEIVING: "Загрузка А из Б" when the transport announced
+  // the size (IPP Content-Length), else "Загрузка А...". Cheap: two int
+  // copies per pass, render() already runs on the OLED_UPDATE_MS cadence.
+  // engineDoneBytes() is the one honest numerator (2.4.11: PWG input
+  // position, latched at completion; raw jobs quote LPT bytes).
+  display.setPrintProgress(engineDoneBytes(),
+                           engineJobBytes ? engineJobBytes : 0UL);
+  display.setRecvProgress(recvBytes, recvTotal);
+  display.setPrinterProblem(lpt.status() == LptStatus::PAPER_OUT ||
+                            lpt.status() == LptStatus::ERROR_STATE);
   display.tick();
   pollButton();                           // BOOT hold: force AP (works while joining too)
   syncLed();                              // LED mirrors the OLED state + printer attention
@@ -1563,6 +1603,7 @@ void loop() {
         rawSpooled[i] = true;
         rawAnnounced[i] = 0;    // fresh announce bookkeeping for THIS job
         recvBytes = 0;               // fresh progress counter for THIS job (2.4.7)
+        recvTotal = 0;               // 2.4.15: raw 9100 announces no size
         // RECEIVING only from IDLE. Overwriting PRINTING here would pause the
         // in-flight job, and the later IDLE->PRINTING transition restarts the
         // PWG decoder on a mid-file reader -> "bad sync" -> job dropped.
@@ -1630,6 +1671,7 @@ void loop() {
     if (peerGone || timedOut) {
       if (rawSpooled[i]) {
         bool stored = queue.endJob(i, false);
+        recvTotal = 0;                // 2.4.15: promise consumed, line goes quiet
         logf("[raw] slot %d: %s - job %s (%s)\n", i,
                       peerGone ? "peer gone (FIN/half-closed, JetDirect)"
                                 : "idle timeout",
