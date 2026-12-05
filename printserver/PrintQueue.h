@@ -1,5 +1,5 @@
 /*
- * PrintQueue.h - spooling of print jobs to LittleFS with sequential job ids.
+ * PrintQueue.h - spooling of print jobs with sequential job ids.
  *
  * Fixes vs original printserver-esp8266:
  *  - original used `byte head/tail` counters and file names without a
@@ -11,6 +11,15 @@
  *  - multi-file streams (one open File per client) kept, but with flush
  *    every 4 KB so a power cut loses at most the current job.
  *
+ * 2.5.0: RAM-FIRST SPOOL. The receive path no longer waits on flash at
+ * all - every job lands in a PSRAM buffer at memcpy speed and moves to
+ * LittleFS at endJob() (one sequential file write, off the receive
+ * path). This is the fix for the field ceiling: writing littlefs
+ * mid-transfer costs ~291 block erases per MiB = ~8.9 s of pure erase
+ * time, a ~115 KiB/s cap that killed every ~1 MiB Android job as
+ * "truncated transfer" while the phone's IPP client gave up on the
+ * stalled TCP window.
+ *
  * This file is part of a port of gianluca-nitti/printserver-esp8266 (GPLv3).
  */
 #pragma once
@@ -19,6 +28,17 @@
 #include <LittleFS.h>
 
 #define MAX_CONCURRENT_JOBS 4
+
+// 2.5.0: per-slot RAM spool size. 8 MB octal PSRAM on the N16R8 target,
+// 4 slots x 1536 KiB = 6 MiB staged concurrently, ~2 MiB left for the
+// Arduino PSRAM heap and the PWG->PCL converter. Sized so every field
+// job seen so far (0.7-1.2 MiB PWG rasters of A4 worksheets) lands in
+// RAM whole; a job bigger than the stage is REFUSED up front with
+// "Задание больше ОЗУ-спула" rather than half-landing (the IPP client
+// gets an honest server-error it can show, the spool never mixes homes
+// for one job). PSRAM absent (dev board without it): stageCap_ = 0 and
+// the queue degrades to the 2.4.17 flash-direct spool, unchanged.
+#define SPOOL_RAM_BYTES (size_t)(1536 * 1024)
 
 class PrintQueue {
 public:
@@ -48,6 +68,13 @@ public:
     return clientId < 0 || clientId >= MAX_CONCURRENT_JOBS ? false
                                                            : writerFailed_[clientId];
   }
+  // 2.5.0: true when the RAM spool refused this job because it announced
+  // (or grew past) the stage capacity - distinct from a flash-full
+  // failure so the IPP answer can name the real reason.
+  bool ramRefused(int clientId) const {
+    return clientId < 0 || clientId >= MAX_CONCURRENT_JOBS ? false
+                                                           : ramRefused_[clientId];
+  }
   // Spool id of the job being written on this slot (0 = no open writer).
   // The IPP Print-Job response quotes it as the REAL job-id/job-uri - a
   // hardcoded 1 referenced a phantom /job/1 that could collide with a
@@ -65,7 +92,7 @@ public:
   uint32_t currentJobId()  const { return curId; }
   // File size of the job being read (2.4.9): the denominator of the
   // "напечатано A из Б (N%)" progress. 0 while no reader is open.
-  size_t  currentJobSize() const { return reader ? (size_t)reader.size() : 0; }
+  size_t  currentJobSize() const;
   bool currentJobIsPwg()   const { return curIsPwg; }   // true = needs PWG->PCL conversion
   void dropCurrent();                         // delete job being read (error path)
   // Cancel-Job support: remove a WAITING job by spool id. Mid-print jobs
@@ -93,12 +120,26 @@ public:
   // How many queued jobs (both flavours) the last begin() removed from /q
   // (user-requested reboot policy). Diagnostic: 0 is not worth a log line.
   int purgedAtBoot() const { return purgedBoot; }
+  // 2.5.0 diagnostic: RAM spool installed (PSRAM present and staged).
+  bool ramSpoolActive() const { return stageCap_ > 0; }
+  size_t ramSpoolBytes() const { return stageCap_; }
+  // ---- test hook: install a RAM stage as if PSRAM were present ----
+  // Host tests cannot ps_malloc real PSRAM; this hands the queue a malloc'd
+  // buffer per slot (or nullptr for "no stage on this slot") and the stage
+  // capacity, exactly the state begin() builds on a PSRAM box. The queue
+  // never owns these buffers on the host (the test frees them).
+  void testInstallStage(int slot, uint8_t* buf, size_t cap) {
+    if (slot < 0 || slot >= MAX_CONCURRENT_JOBS) return;
+    stageBuf_[slot] = buf;
+    stageCap_ = buf ? cap : 0;
+  }
 private:
   File writers[MAX_CONCURRENT_JOBS];
   uint32_t writerIds[MAX_CONCURRENT_JOBS] = {0};
   size_t   writerBytes[MAX_CONCURRENT_JOBS] = {0};
   bool     writerIsPwg[MAX_CONCURRENT_JOBS] = {false};
   bool     writerFailed_[MAX_CONCURRENT_JOBS] = {false}; // a write didn't fit
+  bool     ramRefused_[MAX_CONCURRENT_JOBS] = {false};  // 2.5.0: > stage capacity
   File reader;
   uint8_t pbByte = 0;        // pushback() slot: byte to re-read when armed
   bool pbValid = false;      // pushback armed (set by pushback, eaten by read)
@@ -115,6 +156,17 @@ private:
   // the bytes it stored so the guard stays honest between refreshes.
   size_t   freeBytesCache_ = (size_t)-1;  // -1 = not measured yet
   uint32_t freeBytesCheckedAt_ = 0;
+  // ---- 2.5.0 RAM-FIRST SPOOL ----
+  // Receive side: stageBuf_[slot] holds the whole in-flight job in PSRAM
+  // (memcpy speed, zero flash waits). endJob() flushes the buffer to a
+  // .tmp file and renames - one sequential flash write AFTER the client
+  // is already answered, so erase latency can never stall the transfer.
+  // Read side is UNCHANGED 2.4.17 code: reader/pushback over the finalized
+  // file. One home per job, no stage/file mixing, no dual bookkeeping.
+  // nullptr stage = no PSRAM on that slot: flash-direct spool (2.4.17).
+  uint8_t* stageBuf_[MAX_CONCURRENT_JOBS] = {nullptr, nullptr, nullptr, nullptr};
+  size_t   stageLen_[MAX_CONCURRENT_JOBS] = {0, 0, 0, 0};
+  size_t   stageCap_ = 0;                   // per-slot stage bytes; 0 = PSRAM off
   // rolling job-state registry (jobStateOf/markJobState), oldest replaced
   uint32_t histIds[JOB_HISTORY] = {0};
   uint8_t  histStates[JOB_HISTORY] = {0};

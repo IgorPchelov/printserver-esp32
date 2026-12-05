@@ -1306,23 +1306,27 @@ void handleIpp(WiFiClient c) {
         // full-flag keeps that honest (a job that did not fit is a
         // server-error, not a client-desync).
         bool full = false;
+        bool ramOver = false;   // 2.5.0: RAM spool refused (job > SPOOL_RAM_BYTES)
         while ((r = bs.read(buf, sizeof(buf))) != 0) {
           if (r < 0) { truncated = true; break; }
           queue.write(slot, buf, (size_t)r);
           if (queue.writerFailed(slot)) { full = true; break; }
+          if (queue.ramRefused(slot)) { ramOver = true; break; }
         spoolBytes += (size_t)r;
         recvBytes = hdrAte + (uint32_t)spoolBytes;   // badge/[dbg]/OLED pulse while spooling
         }
         if (full) logln("[ipp] спул переполнен: задание отброшено (не влезло во флэш)");
+        if (ramOver) logln("[ipp] задание больше ОЗУ-спула: увеличьте не получится, увы - разбейте документ");
         recvTotal = 0;                  // 2.4.15: finalize clears the promise;
         uint32_t jid = queue.jobId(slot);    // 0 after endJob - capture first
-        stored = queue.endJob(slot, truncated || full);
+        stored = queue.endJob(slot, truncated || full || ramOver);
         rawActive[slot] = false;
         if (opId == 0x0006) { ippOpenSlot = -1; ippOpenJobId = 0; }
         logf("[ipp] %s: %u B (job %u)%s\n",
                       opId == 0x0006 ? "Send-Document" : "Print-Job",
                       (unsigned)spoolBytes, (unsigned)jid,
                       truncated ? " - DENIED (truncated transfer)" :
+                      ramOver ? " - DENIED (больше ОЗУ-спула)" :
                       stored ? " stored" : " DENIED");
         // IDLE only from RECEIVING - see the slot-taking comment above: never
         // clobber PRINTING, or the running job's decoder restarts mid-file.
@@ -1402,6 +1406,15 @@ void setup() {
        (unsigned)(LittleFS.usedBytes() / 1024), (unsigned)(fsTotal / 1024));
   lpt.begin();
   queue.begin();   // reboot policy: wipes any queued jobs (see PrintQueue)
+  // 2.5.0 banner: the RAM spool line tells the user WHY big jobs now work
+  // (receive in PSRAM, flash only after the client is answered). No PSRAM:
+  // the line says so - the flash-direct 2.4.17 spool, with its ~100 КБ
+  // practical ceiling, is then what the box has.
+  if (queue.ramSpoolActive())
+    logf("[q] ОЗУ-спул: %u КБ x %d слота (приём без записи на флэш)\n",
+         (unsigned)(queue.ramSpoolBytes() / 1024), MAX_CONCURRENT_JOBS);
+  else
+    logln("[q] ОЗУ-спул: НЕТ (PSRAM не найден) - приём прямо во флэш");
   if (queue.purgedAtBoot() > 0)
     logf("[q] reboot policy: purged %d queued job(s) from flash\n",
                   queue.purgedAtBoot());

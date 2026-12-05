@@ -92,9 +92,17 @@ class EspClass {
 public:
   uint64_t getEfuseMac() { return 0; }
   uint32_t getFreeHeap() { return 0; }
+  // 2.4.18 PSRAM stage: host syntax-check surface (returns "no PSRAM" -
+  // the real firmware gates on these before ps_malloc)
+  bool psramFound() { return false; }
+  size_t getPsramSize() { return 0; }
   void restart() {}                       // OTA path: ESP.restart() after Update.end
 };
 extern EspClass ESP;
+
+// 2.4.18 PSRAM-only allocation; on the host it is plain malloc (tests
+// install stages through the test hook, not through psramFound())
+inline void* ps_malloc(size_t n) { return malloc(n); }
 
 inline void neopixelWrite(int, uint8_t, uint8_t, uint8_t) {}
 
@@ -126,3 +134,8 @@ public:
   size_t usedBytes() const { return 0; }
 };
 extern FSClass LittleFS;
+
+// 2.5.0: real Arduino-ESP32 surface used by PrintQueue::begin() - free
+// psramFound() (esp32-hal-psram.h). Syntax-check only; behaviour stubs
+// live in host_littlefs for the queue tests.
+inline bool psramFound() { return false; }

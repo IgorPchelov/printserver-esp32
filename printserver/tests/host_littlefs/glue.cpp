@@ -101,3 +101,6 @@ File File::openNextFile() {
   }
   return File();
 }
+
+// 2.4.18: the ESP object the PSRAM-stage paths in PrintQueue.cpp reference.
+EspClass ESP;

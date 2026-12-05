@@ -527,6 +527,116 @@ int main() {
     CHECK(formFeeds == 2, "engine cycle: 2 pages -> 2 form feeds");
   }
 
+  // ---------- group 13: RAM-FIRST SPOOL (2.5.0) ----------
+  // The flash ceiling (~115 KiB/s, measured: 1 MiB = 8.9 s of littlefs
+  // erase time) killed every ~1 MB Android job as "truncated transfer"
+  // - the phone's IPP client gives a stalled TCP window ~10 s. Jobs now
+  // land in a RAM stage on the receive path and are flushed to flash
+  // ONCE at endJob() (after the client is answered - erase latency is
+  // off the transfer path for good). One home per job at any moment:
+  // RAM while receiving, flash once finalized; the reader is the same
+  // file reader as 2.4.17. Tests install stages through the test hook
+  // (psramFound() is false on the host) and pin the contract:
+  //  a) a RAM-received job round-trips byte-for-byte after endJob
+  //  b) a job BIGGER than the stage is refused honestly (ramRefused),
+  //     nothing half-lands, the queue stays healthy
+  //  c) jobId() works for a live RAM-receiving job (no flash writer open)
+  //  d) payload counts RAM bytes mid-receive (badge keeps moving)
+  //  e) cancel of a RAM job mid-receive leaves no trace
+  //  f) consecutive jobs on the same slot reuse the stage cleanly
+  //  g) no stage installed = the flash-direct 2.4.17 contract (guarded
+  //     by every other group of this suite already - sanity one-liner)
+  {
+    // -- (a) RAM-received round-trip --
+    lfsGlueFormat();
+    {
+      PrintQueue q;
+      q.begin();
+      uint8_t* stage = (uint8_t*)malloc(4096);
+      q.testInstallStage(0, stage, 4096);
+      CHECK(q.startJob(0), "ram: startJob opens");
+      CHECK(q.jobId(0) == 1, "ram: jobId live WITHOUT a flash writer");
+      q.write(0, (const uint8_t*)"RAMJOB", 6);
+      CHECK(!q.ramRefused(0), "ram: within capacity, not refused");
+      CHECK(q.payloadBytes() == 6, "ram: payload counts RAM bytes mid-receive");
+      CHECK(q.endJob(0, false), "ram: endJob finalizes (flush to flash)");
+      CHECK(q.pendingCount() == 1, "ram: job counted pending after flush");
+      CHECK(q.hasData(), "ram: flushed job servable");
+      std::string out = drain(q);
+      CHECK(out == "RAMJOB", "ram: round-trip content exact");
+      CHECK(!q.hasData(), "ram: queue empty after drain");
+      free(stage);
+    }
+
+    // -- (b) bigger than the stage: refused honestly, queue healthy --
+    lfsGlueFormat();
+    {
+      PrintQueue q;
+      q.begin();
+      uint8_t* stage = (uint8_t*)malloc(1024);
+      q.testInstallStage(0, stage, 1024);
+      CHECK(q.startJob(0), "ramref: startJob opens");
+      std::string doc(2560, 'z');
+      q.write(0, (const uint8_t*)doc.data(), doc.size());
+      CHECK(q.ramRefused(0), "ramref: oversize job latches ramRefused");
+      CHECK(!q.endJob(0, false), "ramref: oversize job NOT finalized");
+      CHECK(!q.hasData(), "ramref: nothing servable from the refusal");
+      CHECK(q.pendingCount() == 0, "ramref: pending stays 0");
+      // the queue still works after the refusal:
+      spool(q, 0, "after-ramref", false);
+      CHECK(q.hasData() && drain(q) == "after-ramref",
+            "ramref: queue healthy after the RAM refusal");
+      free(stage);
+    }
+
+    // -- (e) cancel mid-receive: no trace, stage reusable --
+    lfsGlueFormat();
+    {
+      PrintQueue q;
+      q.begin();
+      uint8_t* stage = (uint8_t*)malloc(4096);
+      q.testInstallStage(0, stage, 4096);
+      CHECK(q.startJob(0), "ram-cancel: startJob opens");
+      q.write(0, (const uint8_t*)"CANCELME", 8);
+      CHECK(!q.endJob(0, true), "ram-cancel: cancelled job not finalized");
+      CHECK(q.pendingCount() == 0, "ram-cancel: pending 0");
+      CHECK(!q.hasData(), "ram-cancel: nothing left to serve");
+      // stage slot is immediately reusable for a new job:
+      spool(q, 0, "REUSED", false);
+      CHECK(q.hasData() && drain(q) == "REUSED",
+            "ram-cancel: stage slot reusable right after the cancel");
+      free(stage);
+    }
+
+    // -- (f) consecutive jobs reuse the stage cleanly --
+    lfsGlueFormat();
+    {
+      PrintQueue q;
+      q.begin();
+      uint8_t* stage = (uint8_t*)malloc(4096);
+      q.testInstallStage(0, stage, 4096);
+      spool(q, 0, "FIRST", false);
+      spool(q, 0, "SECOND", false);
+      spool(q, 0, "THIRD", false);
+      CHECK(q.pendingCount() == 3, "ram-multi: three jobs pending");
+      std::string out;
+      while (q.hasData()) { int b = q.readByte(); if (b < 0) break; out.push_back((char)b); }
+      CHECK(out == "FIRSTSECONDTHIRD", "ram-multi: all three drain in order");
+      free(stage);
+    }
+
+    // -- (g) no stage installed: flash-direct contract intact --
+    lfsGlueFormat();
+    {
+      PrintQueue q;
+      q.begin();
+      CHECK(!q.ramSpoolActive(), "no-stage: ramSpoolActive false");
+      spool(q, 0, "FLASHDIRECT", false);
+      CHECK(q.hasData() && drain(q) == "FLASHDIRECT",
+            "no-stage: flash-direct round-trip intact");
+    }
+  }
+
   printf(failures ? "\n%d FAILURES\n" : "\nALL QUEUE TESTS PASSED\n", failures);
   return failures ? 1 : 0;
 }

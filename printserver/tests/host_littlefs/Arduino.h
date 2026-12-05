@@ -65,3 +65,19 @@ inline bool operator==(const String& a, const char* b) { return a.compare(b) == 
 inline uint32_t millis() { return 0; }
 inline void delay(uint32_t) {}
 inline void delayMicroseconds(uint32_t) {}
+
+// ---- 2.4.18 PSRAM surface (the stage spool) ----
+class EspClass {
+public:
+  // tests install stages through PrintQueue::testInstallStage(); begin()
+  // must take the "no PSRAM" branch on the host
+  bool   psramFound() { return false; }
+  size_t getPsramSize() { return 0; }
+  uint32_t getFreeHeap() { return 0; }
+};
+extern EspClass ESP;
+
+// 2.5.0: the firmware calls the REAL Arduino-ESP32 surface - free
+// psramFound() (declared in esp32-hal-psram.h) - keep that name resolvable
+// on the host too (returns false; tests install stages via testInstallStage).
+inline bool psramFound() { return false; }

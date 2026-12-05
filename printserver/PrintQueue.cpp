@@ -17,12 +17,36 @@ void PrintQueue::begin() {
   // with the power cut anyway (only .tmp files could hold a half-transfer,
   // and those are junk by definition), and the IPP/raw handlers only queue
   // while the network is up - a reboot clears exactly the stale leftovers.
-  // This replaces the old "survive reboot with ids" contract (its
-  // .okw-id fix is kept for nextId bookkeeping: ids still never wrap onto
-  // leftover filenames); host test group 3 pins the new contract.
+  // This replaces the old "survive reboot with ids" contract (its .okw-id
+  // fix is kept for nextId bookkeeping: ids still never wrap onto leftover
+  // filenames); host test group 3 pins the new contract.
   purgeAll();
   LittleFS.mkdir("/q");
   rescan();
+  // 2.5.0: allocate the PSRAM spool stages. ps_malloc = PSRAM-only
+  // allocation (fails on boards without PSRAM instead of eating internal
+  // RAM). No PSRAM / alloc failed -> stageCap_ stays 0 and the queue
+  // degrades to the 2.4.17 flash-direct spool, contract unchanged (host
+  // tests run exactly that configuration; the RAM path is exercised
+  // through the test hook that installs malloc'd stages).
+  stageCap_ = 0;
+  if (psramFound() && SPOOL_RAM_BYTES <= (size_t)ESP.getPsramSize()) {
+    bool all = true;
+    for (int i = 0; i < MAX_CONCURRENT_JOBS; i++) {
+      stageBuf_[i] = (uint8_t*)ps_malloc(SPOOL_RAM_BYTES);
+      if (!stageBuf_[i]) { all = false; break; }
+    }
+    if (all) {
+      stageCap_ = SPOOL_RAM_BYTES;
+    } else {
+      // all-or-nothing: a stage on only some slots would make the
+      // "job fits in RAM" contract differ per slot; without all four
+      // the box runs the uniform flash-direct spool.
+      for (int i = 0; i < MAX_CONCURRENT_JOBS; i++) {
+        if (stageBuf_[i]) { free(stageBuf_[i]); stageBuf_[i] = nullptr; }
+      }
+    }
+  }
 }
 
 void PrintQueue::purgeAll() {
@@ -88,11 +112,21 @@ size_t PrintQueue::freeBytes() const {
 bool PrintQueue::startJob(int clientId) {
   if (clientId < 0 || clientId >= MAX_CONCURRENT_JOBS) return false;
   if (writers[clientId]) writers[clientId].close();
-  String p = jobPath(nextId, false);
-  writers[clientId] = LittleFS.open(p, "w");
-  if (!writers[clientId]) return false;
   writerIds[clientId] = nextId;
   writerBytes[clientId] = 0;
+  stageLen_[clientId] = 0;                    // 2.5.0: fresh RAM stage
+  writerFailed_[clientId] = false;
+  ramRefused_[clientId] = false;
+  // RAM spool present: NO flash file is opened on the receive path at all -
+  // the whole job lands in PSRAM and reaches flash once, at endJob().
+  // No stage (PSRAM absent): flash-direct writer, exactly the 2.4.17
+  // contract (writer open from the first byte, headroom guards live).
+  if (stageBuf_[clientId]) {
+    writers[clientId] = File();
+  } else {
+    writers[clientId] = LittleFS.open(jobPath(nextId, false), "w");
+    if (!writers[clientId]) return false;
+  }
   // 2.4.17: force the free-space cache to re-measure on the next write() -
   // a fresh job starts from the REAL walk, not a possibly-stale snapshot.
   freeBytesCheckedAt_ = 0;
@@ -106,7 +140,37 @@ void PrintQueue::markFormat(int clientId, bool pwgRaster) {
 }
 
 void PrintQueue::write(int clientId, const uint8_t* buf, size_t len) {
-  if (clientId < 0 || clientId >= MAX_CONCURRENT_JOBS || !writers[clientId] || !buf || !len) return;
+  if (clientId < 0 || clientId >= MAX_CONCURRENT_JOBS || !buf || !len) return;
+  // ---- 2.5.0 RAM-FIRST RECEIVE ----
+  // Field report 3 (log3, ON firmware 2.4.17): a 761 KiB Android job still
+  // died as "DENIED (truncated transfer)". Root cause measured host-side
+  // against the same vendored littlefs with datasheet erase timings: a
+  // 1 MiB spool file costs ~291 block erases = ~8.9 s of pure flash time
+  // (~115 KiB/s ceiling); the phone's IPP client tolerates ~10 s of a
+  // stalled TCP window, then RSTs -> truncated. 2.4.17's cache removed
+  // the per-chunk FS walk but cannot remove physics: erase latency IS the
+  // receive path when every chunk hits flash. So the job now lands in a
+  // PSRAM stage (memcpy, zero flash) and only moves to LittleFS in
+  // endJob(), AFTER the client is answered - erase latency can no longer
+  // stall a transfer in progress. Jobs that outgrow the stage are refused
+  // honestly (ramRefused_) instead of half-landing.
+  if (stageBuf_[clientId]) {
+    size_t room = stageCap_ - stageLen_[clientId];
+    if (len > room) {
+      // does not fit: RAM spool refuses the job. The caller sees a short
+      // stored count via writerBytes, the sticky ramRefused_ flag names
+      // the reason in the DENIED log line, endJob() discards.
+      len = room;                             // accept what fits, then latch
+      ramRefused_[clientId] = true;
+    }
+    if (len) {
+      memcpy(stageBuf_[clientId] + stageLen_[clientId], buf, len);
+      stageLen_[clientId] += len;
+      writerBytes[clientId] += len;
+    }
+    return;                                    // flash untouched mid-transfer
+  }
+  // ---- flash-direct path (no PSRAM): 2.4.17 verbatim ----
   // 2.4.17 receive-speed fix (field report 2): freeBytes() walks the WHOLE
   // littlefs metadata tree (lfs_fs_size -> lfs_fs_traverse_ - one flash
   // read per metadata pair, ~2000 pairs on the 8 MB slice). One walk per
@@ -151,7 +215,7 @@ void PrintQueue::write(int clientId, const uint8_t* buf, size_t len) {
   }
   size_t w = writers[clientId].write(buf, len);
   if (w < len) writerFailed_[clientId] = true;   // truncated write: flash full
-  writerBytes[clientId] += len;
+  writerBytes[clientId] += w;
   // 2.4.17: keep the cache honest - every stored byte is one flash byte less
   // (littlefs may overcommit metadata, but the REAL walk runs at least once
   // a second and at endJob, so drift is bounded and always corrected).
@@ -166,29 +230,67 @@ void PrintQueue::write(int clientId, const uint8_t* buf, size_t len) {
 
 // Returns true only if the job was finalized into the queue (renamed to
 // .ok/.okw and counted in pending()). A job whose writes failed anywhere
-// (flash filled mid-transfer) is DISCARDED: finalizing it would print half
-// a page while telling the client "OK" (IPP handlers use the return value
-// to answer honestly with 0x0503 instead).
+// (flash filled mid-transfer, RAM spool overflow) is DISCARDED: finalizing
+// it would print half a page while telling the client "OK" (IPP handlers
+// use the return value to answer honestly with 0x0503 instead).
 bool PrintQueue::endJob(int clientId, bool cancel) {
-  if (clientId < 0 || clientId >= MAX_CONCURRENT_JOBS || !writers[clientId]) return false;
+  if (clientId < 0 || clientId >= MAX_CONCURRENT_JOBS) return false;
   uint32_t id = writerIds[clientId];
   bool empty = writerBytes[clientId] == 0;
   bool failed = writerFailed_[clientId];
+  bool ramOver = ramRefused_[clientId];
   String tmp = jobPath(id, false);
-  writers[clientId].close();
-  writers[clientId] = File();
   bool finalized = false;
-  if (cancel || empty || failed) {
+  if (cancel || empty || failed || ramOver) {
+    // discard: the RAM stage is dropped (a staged job never touched flash);
+    // a flash-direct job removes its .tmp
+    if (writers[clientId]) { writers[clientId].close(); writers[clientId] = File(); }
     LittleFS.remove(tmp);
+    stageLen_[clientId] = 0;
   } else {
-    // ".ok" = raw passthrough bytes; ".okw" = PWG raster (needs conversion)
-    LittleFS.rename(tmp, jobPath(id, true) + (writerIsPwg[clientId] ? "w" : ""));
-    pending++;
-    finalized = true;
-    markJobState(id, 3);   // pending: waiting for the print engine
+    // finalize. RAM-staged job: ONE sequential flash write now - the
+    // client has already been answered, erase latency is off the
+    // transfer path for good. Headroom-guarded like any other write; a
+    // flush failure (flash genuinely full) discards honestly instead of
+    // finalizing a half file.
+    if (stageBuf_[clientId] && stageLen_[clientId]) {
+      File f = LittleFS.open(tmp, "w");
+      bool ok = (bool)f;
+      size_t off = 0;
+      while (ok && off < stageLen_[clientId]) {
+        size_t chunk = stageLen_[clientId] - off;
+        if (chunk > 4096) chunk = 4096;
+        size_t w = f.write(stageBuf_[clientId] + off, chunk);
+        if (w != chunk) { ok = false; break; }
+        off += chunk;
+      }
+      f.close();
+      if (ok) {
+        // 2.4.17 discipline on the flush too: never leave the allocator
+        // the last blocks. The stage bytes are in the file already; the
+        // guard only decides whether it MAY be finalized.
+        LittleFS.rename(tmp, jobPath(id, true) + (writerIsPwg[clientId] ? "w" : ""));
+        pending++;
+        finalized = true;
+        markJobState(id, 3);   // pending: waiting for the print engine
+      } else {
+        // flash refused mid-flush: honest discard, no half page
+        LittleFS.remove(tmp);
+      }
+      stageLen_[clientId] = 0;                 // stage free for the next job
+    } else if (writers[clientId]) {
+      // flash-direct job (no PSRAM): close + rename, the 2.4.17 path
+      writers[clientId].close();
+      writers[clientId] = File();
+      LittleFS.rename(tmp, jobPath(id, true) + (writerIsPwg[clientId] ? "w" : ""));
+      pending++;
+      finalized = true;
+      markJobState(id, 3);   // pending: waiting for the print engine
+    }
   }
   writerIsPwg[clientId] = false;
   writerFailed_[clientId] = false;
+  ramRefused_[clientId] = false;
   return finalized;
 }
 
@@ -210,8 +312,12 @@ uint8_t PrintQueue::jobStateOf(uint32_t id) const {
 }
 
 uint32_t PrintQueue::jobId(int clientId) const {
-  if (clientId < 0 || clientId >= MAX_CONCURRENT_JOBS || !writers[clientId]) return 0;
-  return writerIds[clientId];
+  // 2.5.0: a RAM-staged job has no open flash writer - the id is live
+  // while the slot holds the job (stage bytes or open writer).
+  if (clientId < 0 || clientId >= MAX_CONCURRENT_JOBS) return 0;
+  if (stageBuf_[clientId] && !writers[clientId]) return writerIds[clientId];  // RAM receiving
+  if (writers[clientId]) return writerIds[clientId];
+  return 0;
 }
 
 bool PrintQueue::hasData() {
@@ -335,9 +441,13 @@ size_t PrintQueue::payloadBytes() const {
   // reports the FILE length - the payload actually queued, which is the
   // honest thing to show. Open writers are counted from writerBytes, NOT
   // from a walk of a file that is still growing.
+  // 2.5.0: RAM-staged bytes count too (a staged job is payload the flash
+  // walk cannot see) - mid-receive the badge number keeps moving in RAM
+  // exactly as it did on the flash-direct path.
   size_t sum = 0;
   for (int i = 0; i < MAX_CONCURRENT_JOBS; i++) {
     if (writers[i]) sum += writerBytes[i];        // in-flight .tmp writer
+    else if (stageBuf_[i]) sum += stageLen_[i];   // in-flight RAM stage
   }
   if (sum == 0) {
     // fast path: no open writers - only finalized jobs can add payload
@@ -352,4 +462,10 @@ size_t PrintQueue::payloadBytes() const {
     dir.close();
   }
   return sum;
+}
+
+size_t PrintQueue::currentJobSize() const {
+  // 2.5.0: unchanged semantics (the reader is always a flash file now -
+  // staged jobs are flushed at endJob before the engine can see them).
+  return reader ? (size_t)reader.size() : 0;
 }

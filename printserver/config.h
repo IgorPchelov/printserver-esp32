@@ -19,7 +19,26 @@
 // it, so anyone can tell which build a flashed box is running. Minor for
 // notable features, patch for small tweaks/fixes.
 #define FIRMWARE_NAME    "ESP Print Server"
-#define FIRMWARE_VERSION "2.4.17"
+#define FIRMWARE_VERSION "2.5.0"
+// 2.5.0 (field report 3, RAM-FIRST SPOOL): the ~1 MB Android jobs STILL
+// died as "DENIED (truncated transfer)" ON 2.4.17 - the FS-walk cache was
+// not the remaining bottleneck. Measured host-side against the same
+// vendored littlefs with datasheet erase timings: a 1 MiB spool file
+// costs ~291 block erases = ~8.9 s of pure flash time (~115 KiB/s
+// ceiling); the phone's IPP client tolerates ~10 s of a stalled TCP
+// window, then RSTs. Erase latency IS the receive path when every
+// chunk hits flash. Jobs now land in a PSRAM stage (4 x 1536 KiB =
+// 6 MiB of the 8 MiB octal PSRAM, memcpy speed) and reach LittleFS
+// exactly once, at endJob(), AFTER the client is answered - one home
+// per job (RAM while receiving, flash once finalized), the reader is
+// the unchanged 2.4.17 file reader. Jobs over the stage are refused
+// honestly ("больше ОЗУ-спула" in the [ipp] line) instead of half-
+// landing. No PSRAM on the board: stageCap_=0, the flash-direct
+// 2.4.17 spool runs unchanged. Boot banner states which mode is live:
+// "[q] ОЗУ-спул: 1536 КБ x 4 слота (приём без записи на флэш)".
+// Host suite 2180 ok / 0 fail (queue +7: RAM round-trip, oversize
+// refusal + recovery, cancel-mid-RAM, stage reuse x3, flash-direct
+// no-PSRAM sanity; jobId live without a flash writer).
 // 2.4.17 (field report 2): three field symptoms, three roots. (а)
 // ANDROID PRINTS CAME OUT INVERTED (white<->black): CUPS raster 1-bit
 // convention is 1=white/0=black, PCL raster wants 1=dot - finishLine()

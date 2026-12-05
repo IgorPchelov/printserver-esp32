@@ -155,3 +155,5 @@ private:
 
 // test-side: format + mount the RAM FS (fresh state between test groups)
 void lfsGlueFormat();
+// 2.4.18: PSRAM-only alloc for the stage buffers; plain malloc on the host.
+inline void* ps_malloc(size_t n) { return malloc(n); }
