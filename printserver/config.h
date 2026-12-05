@@ -19,7 +19,17 @@
 // it, so anyone can tell which build a flashed box is running. Minor for
 // notable features, patch for small tweaks/fixes.
 #define FIRMWARE_NAME    "ESP Print Server"
-#define FIRMWARE_VERSION "2.4.15"
+#define FIRMWARE_VERSION "2.4.16"
+// 2.4.16 (field report): divider pack (10k/20k) installed on all five
+// status lines, NO printer on the DB25 - the 20k legs beat the weak ~45k
+// internal pull-ups on the LOW-active lines, ERROR read ~1.0 V = LOW, and
+// rawStatus() checked ERROR first: the box said "ошибка принтера" about
+// an empty connector (lifting the dividers' GND wire let the pull-up win
+// and it flipped to "принтер не подключен" - the user's two observations,
+// both explained by the same root). Fix: an ERROR assertion only counts
+// as a real error when the port has ever seen life on a HIGH-active line
+// (SELECT/BUSY/PE sticky in wiredMask); an otherwise dead port reports
+// UNKNOWN ("не подключен"). Host-pinned by tests/test_lptstatus.cpp.
 // 2.4.15: OLED progress lines (user request): "Печать NN%" while the
 // engine feeds the printer (unknown total -> the honest fed-byte count;
 // paper-out/error/offline texts still win), "Загрузка А из Б" while a job

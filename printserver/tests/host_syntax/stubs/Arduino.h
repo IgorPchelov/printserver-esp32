@@ -69,7 +69,12 @@ inline void delay(uint32_t) {}
 inline void delayMicroseconds(uint32_t) {}
 inline void pinMode(int, int) {}
 inline void digitalWrite(int, int) {}
-inline int digitalRead(int) { return 0; }
+// Behaviour hook for the LPT classification test (test_lptstatus.cpp):
+// when non-null, digitalRead routes through it, so the test can emulate
+// a wiring bench (divider pack levels). Null = the old always-0 default,
+// which keeps every other syntax-check link unchanged.
+extern int (*lptDigitalReadHook)(int);
+inline int digitalRead(int pin) { return lptDigitalReadHook ? lptDigitalReadHook(pin) : 0; }
 inline int min(int a, int b) { return a < b ? a : b; }
 inline size_t min(size_t a, size_t b) { return a < b ? a : b; }
 inline int max(int a, int b) { return a > b ? a : b; }

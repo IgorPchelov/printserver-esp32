@@ -35,6 +35,11 @@ g++ -std=c++17 -w -I. -I.. -Ihost_syntax/stubs -o test_scroll \
     ../NetService.cpp host_syntax/stubs/stub_globals.cpp && \
     ./test_scroll || rc=1
 
+echo "== LPT status classification tests (2.4.16) =="
+g++ -std=c++17 -w -I. -I.. -Ihost_syntax/stubs -o test_lptstatus \
+    test_lptstatus.cpp ../ParallelPort.cpp && \
+    ./test_lptstatus || rc=1
+
 echo "== Web panel page tests =="
 g++ -std=c++17 -w -I. -I.. -Ihost_syntax/stubs -o test_web \
     test_web.cpp && ./test_web || rc=1

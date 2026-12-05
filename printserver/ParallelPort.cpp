@@ -99,6 +99,22 @@ LptStatus ParallelPort::rawStatus() {
   bool pe   = lineWired(W_PE)     && (digitalRead(PIN_LPT_PE)     == HIGH);
   bool sel  = lineWired(W_SELECT) && (digitalRead(PIN_LPT_SELECT) == HIGH);
   bool busy = lineWired(W_BUSY)   && (digitalRead(PIN_LPT_BUSY)   == HIGH);
+  // 2.4.16 (field report): divider pack installed, NO printer on the DB25.
+  // The 20k legs hold every line at its passive level - and on ERROR and
+  // ACK (the only lines whose ACTIVE level is LOW) the 20k-to-GND beats
+  // the weak internal pull-up (~45k), so ERROR sits near 1.0 V and READS
+  // LOW: 2.4.15 reported "ошибка принтера" about an empty connector, and
+  // lifting the dividers' GND wire "fixed" it (ERROR floated back HIGH).
+  // The divider pack itself proves no printer is there: SELECT, BUSY and
+  // PE can never assert without one driving them (their passive level is
+  // the pull-down one, and the internal pulls only reinforce it). So an
+  // ERROR assertion only counts as a REAL error when the port has ever
+  // seen life on a HIGH-active line (SELECT/BUSY/PE sticky in wiredMask,
+  // self-healed by poll() even when the printer powers up after the ESP);
+  // ERROR "asserted" on an otherwise dead port is the pull-down artifact
+  // of the missing printer - honest answer: "не подключен".
+  bool everAlive = lineWired(W_SELECT) || lineWired(W_BUSY) || lineWired(W_PE);
+  if (err && !everAlive) return LptStatus::UNKNOWN;
   if (err)            return LptStatus::ERROR_STATE;
   if (pe)             return LptStatus::PAPER_OUT;
   if (!sel)           return LptStatus::OFFLINE;

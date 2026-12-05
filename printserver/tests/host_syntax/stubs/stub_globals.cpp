@@ -9,3 +9,7 @@ FSClass LittleFS;
 WiFiClass WiFi;
 MDNSClass MDNS;
 const void* u8g2_font_6x12_t_cyrillic = 0;
+// digitalRead behaviour hook (null = always-0 default). Defined here so
+// every TU that links stub_globals gets the symbol; test_lptstatus.cpp
+// installs its wiring-bench callback into it at static-init time.
+int (*lptDigitalReadHook)(int) = nullptr;
