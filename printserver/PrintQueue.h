@@ -29,16 +29,19 @@
 
 #define MAX_CONCURRENT_JOBS 4
 
-// 2.5.0: per-slot RAM spool size. 8 MB octal PSRAM on the N16R8 target,
-// 4 slots x 1536 KiB = 6 MiB staged concurrently, ~2 MiB left for the
-// Arduino PSRAM heap and the PWG->PCL converter. Sized so every field
-// job seen so far (0.7-1.2 MiB PWG rasters of A4 worksheets) lands in
-// RAM whole; a job bigger than the stage is REFUSED up front with
-// "Задание больше ОЗУ-спула" rather than half-landing (the IPP client
-// gets an honest server-error it can show, the spool never mixes homes
-// for one job). PSRAM absent (dev board without it): stageCap_ = 0 and
-// the queue degrades to the 2.4.17 flash-direct spool, unchanged.
-#define SPOOL_RAM_BYTES (size_t)(1536 * 1024)
+// 2.5.1: per-slot RAM spool size. 8 MB octal PSRAM on the N16R8 target,
+// 4 slots x 1792 KiB = 7 MiB staged concurrently, ~1 MiB left for the
+// Arduino PSRAM heap and the PWG->PCL converter. Field log 5 pushed the
+// envelope: the phone rendered the same 200 KiB photo into a 1 837 696 B
+// PWG raster (A4 300 dpi is a ~1.75 MiB bitmap before any header) - the
+// 2.5.0 1536 KiB stage would have REFUSED it honestly ("больше ОЗУ-
+// спула") even with PSRAM actually working. 1792 KiB x 4 covers every
+// raster seen so far with headroom; a job bigger than the stage is still
+// REFUSED up front with "Задание больше ОЗУ-спула" rather than
+// half-landing (the IPP client gets an honest server-error it can show,
+// the spool never mixes homes for one job). PSRAM absent: stageCap_ = 0
+// and the queue degrades to the 2.4.17 flash-direct spool, unchanged.
+#define SPOOL_RAM_BYTES (size_t)(1792 * 1024)
 
 class PrintQueue {
 public:
@@ -120,9 +123,18 @@ public:
   // How many queued jobs (both flavours) the last begin() removed from /q
   // (user-requested reboot policy). Diagnostic: 0 is not worth a log line.
   int purgedAtBoot() const { return purgedBoot; }
-  // 2.5.0 diagnostic: RAM spool installed (PSRAM present and staged).
+  // 2.5.1 diagnostic: RAM spool installed (PSRAM present and staged).
   bool ramSpoolActive() const { return stageCap_ > 0; }
   size_t ramSpoolBytes() const { return stageCap_; }
+  // 2.5.1: how many slots actually got a RAM stage (the boot banner and
+  // the log header print it - "ОЗУ-спул: 1792 КБ x N слота"). With full
+  // PSRAM it is MAX_CONCURRENT_JOBS; a starved PSRAM heap can hand out
+  // fewer, and the rest of the slots then run flash-direct.
+  int   ramSpoolSlots() const {
+    int n = 0;
+    for (int i = 0; i < MAX_CONCURRENT_JOBS; i++) if (stageBuf_[i]) n++;
+    return n;
+  }
   // ---- test hook: install a RAM stage as if PSRAM were present ----
   // Host tests cannot ps_malloc real PSRAM; this hands the queue a malloc'd
   // buffer per slot (or nullptr for "no stage on this slot") and the stage

@@ -23,29 +23,32 @@ void PrintQueue::begin() {
   purgeAll();
   LittleFS.mkdir("/q");
   rescan();
-  // 2.5.0: allocate the PSRAM spool stages. ps_malloc = PSRAM-only
+  // 2.5.0/2.5.1: allocate the PSRAM spool stages. ps_malloc = PSRAM-only
   // allocation (fails on boards without PSRAM instead of eating internal
   // RAM). No PSRAM / alloc failed -> stageCap_ stays 0 and the queue
   // degrades to the 2.4.17 flash-direct spool, contract unchanged (host
   // tests run exactly that configuration; the RAM path is exercised
   // through the test hook that installs malloc'd stages).
+  // 2.5.1 FALLBACK LADDER: if the full 4 x 1792 KiB does not fit (a PSRAM
+  // heap already partly consumed by WiFi/BT buffers), step down to
+  // 3, 2 or 1 stage(s) instead of giving up on RAM entirely - one RAM
+  // stage still takes the biggest job off the flash path; the slots that
+  // got no stage run flash-direct, same as a no-PSRAM box. getPsramSize()
+  // returning 0 while psramFound() is true happens on cores where the
+  // heap accounting lags - the ladder handles that too (0 stages).
   stageCap_ = 0;
-  if (psramFound() && SPOOL_RAM_BYTES <= (size_t)ESP.getPsramSize()) {
-    bool all = true;
-    for (int i = 0; i < MAX_CONCURRENT_JOBS; i++) {
-      stageBuf_[i] = (uint8_t*)ps_malloc(SPOOL_RAM_BYTES);
-      if (!stageBuf_[i]) { all = false; break; }
+  if (psramFound()) {
+    const size_t psTotal = (size_t)ESP.getPsramSize();
+    int slots = 0;
+    while (slots < MAX_CONCURRENT_JOBS &&
+           (size_t)(slots + 1) * SPOOL_RAM_BYTES <= psTotal) {
+      stageBuf_[slots] = (uint8_t*)ps_malloc(SPOOL_RAM_BYTES);
+      if (!stageBuf_[slots]) break;              // heap refused: keep what we have
+      slots++;
     }
-    if (all) {
-      stageCap_ = SPOOL_RAM_BYTES;
-    } else {
-      // all-or-nothing: a stage on only some slots would make the
-      // "job fits in RAM" contract differ per slot; without all four
-      // the box runs the uniform flash-direct spool.
-      for (int i = 0; i < MAX_CONCURRENT_JOBS; i++) {
-        if (stageBuf_[i]) { free(stageBuf_[i]); stageBuf_[i] = nullptr; }
-      }
-    }
+    // whole-multiple sanity: stages are uniform (per-slot contract), so a
+    // stage count of 2 means slots 0..1; the rest stay flash-direct.
+    stageCap_ = slots > 0 ? SPOOL_RAM_BYTES : 0;
   }
 }
 

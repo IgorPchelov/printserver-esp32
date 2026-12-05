@@ -96,6 +96,12 @@ public:
   // the real firmware gates on these before ps_malloc)
   bool psramFound() { return false; }
   size_t getPsramSize() { return 0; }
+  // 2.5.1 tech-header surface (logTechHeader): chip identity + heap/flash
+  // numbers, all constant on the host - syntax check only
+  const char* getChipModel() { return "ESP32-S3"; }
+  uint8_t getChipRevision() { return 0; }
+  size_t getFlashChipSize() { return 16UL * 1024UL * 1024UL; }
+  size_t getHeapSize() { return 0; }
   void restart() {}                       // OTA path: ESP.restart() after Update.end
 };
 extern EspClass ESP;

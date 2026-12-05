@@ -62,7 +62,15 @@ NetService net;
 // the print engine). A generated `UiState uiFor(EngineState);` there
 // breaks the build ("EngineState was not declared"), so uiFor() keeps an
 // explicit prototype next to the enum instead.
-LogRingT<4096> logRing;
+// 53-91: the debug log ring. 2.5.1: 8 KB (see LogRing.h) and, right below
+// it, logTechHeader() - the user asked for the box's technical identity at
+// the TOP of every log fetch: version, chip, PSRAM, heap, spool mode.
+LogRingT<8192> logRing;
+// The tech header, re-usable by the /log handler (it prepends the header
+// on every fetch so it survives ring eviction). Built once at boot, kept
+// in a String (statically sized well under a KiB).
+String techHeader;
+void logTechHeader();                      // fills techHeader + logs it
 void logln(const String& s);              // String overload (defined below)
 void logf(const char* fmt, ...);          // printf-style log line
 void logln(const String& s) {             // String overload
@@ -89,13 +97,54 @@ void logf(const char* fmt, ...) {
   logRing.append(line, (size_t)n);
 }
 
+size_t fsTotal = 0;
+
+// ---------------- tech header (2.5.1, user request) ----------------
+// The user's ask: "ещё ты хотел добавить в Лог версию прошивки. Думаю в
+// начале лога нужна вся техническая информация" - every /log fetch should
+// START with the box's identity, not mid-story chatter. Built ONCE after
+// the queue is up (PSRAM known), then:
+//  - logged to the ring at boot (visible in serial too);
+//  - PREPENDED by the /log handler on every fetch - ring eviction can
+//    never hide it again (log5: the 4 KB ring had already lost the boot
+//    banner by the time the user opened /log, and the log looked like it
+//    began nowhere).
+void logTechHeader() {
+  techHeader = String(FIRMWARE_NAME) + " " + FIRMWARE_VERSION + "\n";
+  techHeader += String("чип: ") + ESP.getChipModel() +
+                " rev." + String(ESP.getChipRevision()) +
+                ", флэш " + String((ESP.getFlashChipSize() + 524287) / 1048576) + " МБ";
+  techHeader += ", PSRAM " + String(psramFound() ?
+                String((ESP.getPsramSize() + 524287) / 1048576) + " МБ" : String("нет"));
+  techHeader += "\n";
+  techHeader += "режим спула: ";
+  if (queue.ramSpoolActive())
+    techHeader += "ОЗУ " + String((queue.ramSpoolBytes() + 1023) / 1024) + " КБ x "
+                + String(queue.ramSpoolSlots()) + " слота, приём без записи на флэш";
+  else
+    techHeader += "флэш напрямую (PSRAM не найден)";
+  techHeader += String("\n");
+  techHeader += "ОЗУ кучи: " + String(ESP.getHeapSize() / 1024) + " КБ, свободно "
+                + String(ESP.getFreeHeap() / 1024) + " КБ";
+  techHeader += ", спул-флэш " + String(fsTotal / 1024) + " КБ из "
+                + String((size_t)LittleFS.totalBytes() / 1024) + " КБ\n";
+  // into the ring + serial, so even a raw serial session sees it
+  int last = 0;
+  while (last < (int)techHeader.length()) {
+    int nl = techHeader.indexOf('\n', last);
+    String l = techHeader.substring(last, nl < 0 ? (int)techHeader.length() : nl);
+    if (l.length()) logln("[i] " + l);
+    if (nl < 0) break;
+    last = nl + 1;
+  }
+}
+
 // ---------------- spool capacity hint (2.4.8) ----------------
 // REAL mounted size of the littlefs partition, read once at boot. The web
 // "Спул ... из N" hint used the compile-time LITTLEFS_TOTAL guess, which
 // read 8064 КБ on a 16 MB board and confused the user ("у нас esp вроде
 // 16384"). totalBytes() is what littlefs actually mounted, so the hint
 // always matches the partition table; a boot line states it once.
-size_t fsTotal = 0;
 
 // ---------------- raw 9100 (JetDirect) ----------------
 // Spool slots shared by ALL inbound protocols: the raw 9100 accept loop AND
@@ -694,7 +743,11 @@ void handleHttp(WiFiClient c) {
     // first. Served as text/plain: the index page's fetch() drops it into
     // a <pre> verbatim, and a desktop browser (curl / "открыть в новой
     // вкладке") shows the same story without the panel chrome.
-    char tmp[4097];
+    // 2.5.1: the TECH HEADER goes FIRST on every fetch (user request:
+    // "в начале лога нужна вся техническая информация") - ring eviction
+    // can never hide the version/PSRAM/spool-mode again, because the
+    // header is re-attached here, not just logged once at boot.
+    char tmp[8193];
     size_t n = logRing.copyOut(tmp, sizeof(tmp) - 1);
     tmp[n] = 0;
     // head bytes of an evicted line would begin mid-line: drop up to the
@@ -702,7 +755,9 @@ void handleHttp(WiFiClient c) {
     char* start = tmp;
     if (n && n == sizeof(tmp) - 1 && (start = strchr(tmp, '\n')) != nullptr) start++;
     else start = tmp;
-    httpSend(c, "text/plain; charset=utf-8", String(start));
+    String out = techHeader;
+    out += start;
+    httpSend(c, "text/plain; charset=utf-8", out);
   } else if (method == "POST" && path == "/reboot") {
     // 2.4.9 (user request): a "Перезагрузить ESP" button on the panel.
     // Refused while printing or with jobs queued (mirrors the /update gate):
@@ -1318,6 +1373,12 @@ void handleIpp(WiFiClient c) {
         if (full) logln("[ipp] спул переполнен: задание отброшено (не влезло во флэш)");
         if (ramOver) logln("[ipp] задание больше ОЗУ-спула: увеличьте не получится, увы - разбейте документ");
         recvTotal = 0;                  // 2.4.15: finalize clears the promise;
+        recvBytes = 0;                  // 2.5.1: ...and the OLED line goes quiet
+        // (log5 symptom "Написано на экране загрузка 0 чего-то байт": after a
+        // DENIED transfer the numerator kept the last mid-receive value
+        // until the next job overwrote it, while engState had already
+        // returned to IDLE - the RECEIVING line showed a frozen "0 Б".
+        // Zeroing BOTH fields here matches the raw-path finalize.)
         uint32_t jid = queue.jobId(slot);    // 0 after endJob - capture first
         stored = queue.endJob(slot, truncated || full || ramOver);
         rawActive[slot] = false;
@@ -1406,13 +1467,16 @@ void setup() {
        (unsigned)(LittleFS.usedBytes() / 1024), (unsigned)(fsTotal / 1024));
   lpt.begin();
   queue.begin();   // reboot policy: wipes any queued jobs (see PrintQueue)
-  // 2.5.0 banner: the RAM spool line tells the user WHY big jobs now work
-  // (receive in PSRAM, flash only after the client is answered). No PSRAM:
-  // the line says so - the flash-direct 2.4.17 spool, with its ~100 КБ
-  // practical ceiling, is then what the box has.
+  // 2.5.1: the tech header FIRST (user request: "в начале лога нужна вся
+  // техническая информация"), right after the queue is up so the PSRAM
+  // state is already known - version, chip, PSRAM, heap, spool mode.
+  logTechHeader();
+  // 2.5.0 banner kept as its own [q] line (the header names the mode too,
+  // but the [q] prefix groups it with the other queue lines; the slot
+  // count now tells how many stages the PSRAM heap actually handed out).
   if (queue.ramSpoolActive())
     logf("[q] ОЗУ-спул: %u КБ x %d слота (приём без записи на флэш)\n",
-         (unsigned)(queue.ramSpoolBytes() / 1024), MAX_CONCURRENT_JOBS);
+         (unsigned)(queue.ramSpoolBytes() / 1024), queue.ramSpoolSlots());
   else
     logln("[q] ОЗУ-спул: НЕТ (PSRAM не найден) - приём прямо во флэш");
   if (queue.purgedAtBoot() > 0)
@@ -1642,6 +1706,22 @@ void loop() {
         // chunk; its short-write path (w < len) still latches
         // writerFailed_ for endJob() to discard the truncated job.
         queue.write(i, buf, (size_t)n);
+        // 2.5.1: the RAW path must honour the RAM refusal exactly like the
+        // IPP path (log5: a raw/PCL job bigger than the RAM stage would be
+        // silently discarded by endJob() with only the 2.4.11 flash
+        // overflow text). Stop draining, name the reason, drop the job.
+        if (queue.ramRefused(i)) {
+          queue.endJob(i, true);
+          logln("[raw] задание больше ОЗУ-спула - соединение закрыто, задание отброшено");
+          rawClients[i].stop();
+          rawActive[i] = false;
+          rawDead[i] = false;
+          if (engState == EngineState::RECEIVING) {
+            engState = EngineState::IDLE;
+            display.setState(uiFor(engState));
+          }
+          continue;
+        }
         // 2.4.9: a raw job arriving byte-by-byte left NO trace until the
         // finalize line (the [dbg] приём pulse is 2 s-cadenced). Announce
         // the first byte and then every full 16 KiB - the log now tells
@@ -1685,6 +1765,7 @@ void loop() {
       if (rawSpooled[i]) {
         bool stored = queue.endJob(i, false);
         recvTotal = 0;                // 2.4.15: promise consumed, line goes quiet
+        recvBytes = 0;                // 2.5.1: numerator too (see the IPP finalize)
         logf("[raw] slot %d: %s - job %s (%s)\n", i,
                       peerGone ? "peer gone (FIN/half-closed, JetDirect)"
                                 : "idle timeout",
@@ -1749,11 +1830,12 @@ void loop() {
       // too - the pulse used to flip to the OUTPUT count on the last line
       // ("1.0 МБ из 304 КБ (356%)" in the field log).
       unsigned long done = engineDoneBytes();
-      logf("[dbg] печать: %s из %s (%u%%) | q=%d | heap=%u\n",
+      logf("[dbg] печать: %s из %s (%u%%) | q=%d | heap=%u | ОЗУ=%s\n",
                     fmtBytes(done).c_str(),
                     engineJobBytes ? fmtBytes((unsigned long)engineJobBytes).c_str() : "?",
                     engineJobBytes ? (unsigned)(done * 100UL / engineJobBytes) : 0U,
-                    queue.pendingCount(), (unsigned)ESP.getFreeHeap());
+                    queue.pendingCount(), (unsigned)ESP.getFreeHeap(),
+                    queue.ramSpoolActive() ? "спул" : "нет");
     }
   } else if (engState == EngineState::RECEIVING) {
     // 2 s receive pulse too (2.4.7): a Windows socket print drips over
@@ -1765,10 +1847,11 @@ void loop() {
     // 484 Б, numbers the user could not map to anything.
     if (millis() - lastDbgPrint > 2000) {
       lastDbgPrint = millis();
-      logf("[dbg] приём: байт=%lu | спул=%u Б | q=%d | heap=%u\n",
+      logf("[dbg] приём: байт=%lu | спул=%u Б | q=%d | heap=%u | ОЗУ-спул=%s\n",
                     (unsigned long)recvBytes,
                     (unsigned)queue.payloadBytes(), queue.pendingCount(),
-                    (unsigned)ESP.getFreeHeap());
+                    (unsigned)ESP.getFreeHeap(),
+                    queue.ramSpoolActive() ? "да" : "НЕТ");
     }
   } else {
     if (millis() - lastDbg > 10000) {

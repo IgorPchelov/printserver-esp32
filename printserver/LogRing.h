@@ -92,8 +92,13 @@ private:
   unsigned lines = 0; // total lines ever appended (monotonic)
 };
 
-// The one instance the firmware logs into (4 KB: ~40 lines of story).
+// The one instance the firmware logs into. 2.5.1: 8 KB (~80 lines) - the
+// 4 KB ring evicted the boot banner within minutes of field chatter
+// (log5: the [q] ОЗУ-спул line was already gone when the user fetched
+// /log, so the log began mid-story with no clue which firmware or spool
+// mode was even running). The tech header is additionally re-printed by
+// the /log handler itself, so it survives any eviction.
 // Host tests instantiate their own LogRingT<N> and never touch this.
 #if defined(ARDUINO_ARCH_ESP32) || defined(ESP32)
-extern LogRingT<4096> logRing;
+extern LogRingT<8192> logRing;
 #endif

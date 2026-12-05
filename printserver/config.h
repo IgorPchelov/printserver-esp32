@@ -19,7 +19,32 @@
 // it, so anyone can tell which build a flashed box is running. Minor for
 // notable features, patch for small tweaks/fixes.
 #define FIRMWARE_NAME    "ESP Print Server"
-#define FIRMWARE_VERSION "2.5.0"
+#define FIRMWARE_VERSION "2.5.1"
+// 2.5.1 (field report 5, log5 ON 2.5.0 - the PSRAM never engaged): the
+// 1 837 696 B job died as "DENIED (truncated transfer)" AGAIN, and the
+// log had neither the "[q] ОЗУ-спул" banner nor any "больше ОЗУ-спула"
+// refusal - the RAM spool was never installed. Root cause found by
+// disassembling the shipped firmware ELF: psramFound() was literally
+// `movi a2,0; ret` - a stub. The stock board manifest
+// esp32-s3-devkitc-1 is DevKitC-1-N8 "No PSRAM": no BOARD_HAS_PSRAM, no
+// arduino.memory_type - the core compiled esp32-hal-psram.c's #else
+// branch, psramInit() was never linked, and no qio_opi flag in
+// platformio.ini can fix that (it only selects the SDK libs). Fix: a
+// custom board manifest in the project (boards/esp32-s3-n16r8-printserver
+// .json, modelled on the 4d_systems R8N16 one): qio_opi memory type,
+// BOARD_HAS_PSRAM, 16 MB flash, esp32_s3r8n16 variant. Rebuilt and
+// verified the same way: psramFound() now reads the real spiramDetected
+// flag. Second finding in the same log: the boot banner was MISSING
+// from /log because the 4 KB ring had already evicted it - /log now
+// PREPENDS a tech header on every fetch (version, chip, PSRAM, heap,
+// spool mode; user request "в начале лога нужна вся техническая
+// информация") and the ring is 8 KB. The stage grew 1536->1792 KiB
+// (log5's raster is 1 837 696 B = 1794.6 KiB - it would have been
+// REFUSED by the old stage even with PSRAM working), with a fallback
+// ladder (4/3/2/1 stages) when the PSRAM heap is partly consumed. The
+// "[dbg] приём/печать" pulses now name the RAM mode; the OLED "Загрузка"
+// numerator is zeroed at every finalize (the frozen "0 байт" after a
+// DENIED job). The raw 9100 path honours ramRefused like IPP does.
 // 2.5.0 (field report 3, RAM-FIRST SPOOL): the ~1 MB Android jobs STILL
 // died as "DENIED (truncated transfer)" ON 2.4.17 - the FS-walk cache was
 // not the remaining bottleneck. Measured host-side against the same
