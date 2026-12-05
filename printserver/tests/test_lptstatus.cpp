@@ -122,6 +122,35 @@ int main() {
           "PE high (printer-driven): PAPER_OUT, not UNKNOWN");
   }
 
+  // ============ F. 2.4.17: paper-out outranks the ERROR artifact ========
+  {
+    // Field report 2: paper ran out (PE high) AND the ERROR node sat at its
+    // empty-socket divider level (reads LOW). 2.4.16 checked ERROR first,
+    // so the panel said "ошибка принтера" while the truth was "нет бумаги".
+    lptPinLevel.clear();
+    passiveAll();
+    lptPinLevel[PIN_LPT_PE]    = HIGH;   // the real event
+    lptPinLevel[PIN_LPT_ERROR] = LOW;    // the same divider artifact
+    ParallelPort lpt;
+    lpt.begin();
+    CHECK(lpt.status() == LptStatus::PAPER_OUT,
+          "PE high + ERROR artifact low: PAPER_OUT wins (2.4.17)");
+  }
+
+  // ============ G. 2.4.17: ERROR counts only on a SELECT/BUSY-live port =
+  {
+    // The printer is present (SELECT high) and jammed: a REAL error.
+    // wiredMask at boot saw SELECT high -> everAlive via SELECT.
+    lptPinLevel.clear();
+    passiveAll();
+    lptPinLevel[PIN_LPT_SELECT] = HIGH;
+    lptPinLevel[PIN_LPT_ERROR]  = LOW;   // real jam now
+    ParallelPort lpt;
+    lpt.begin();
+    CHECK(lpt.status() == LptStatus::ERROR_STATE,
+          "SELECT-high + ERROR low: ERROR_STATE (real error on live port)");
+  }
+
   printf(fails ? "\n%d FAIL\n" : "\nall lptstatus checks passed\n", fails);
   return fails ? 1 : 0;
 }

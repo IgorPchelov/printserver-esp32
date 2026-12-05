@@ -93,6 +93,9 @@ bool PrintQueue::startJob(int clientId) {
   if (!writers[clientId]) return false;
   writerIds[clientId] = nextId;
   writerBytes[clientId] = 0;
+  // 2.4.17: force the free-space cache to re-measure on the next write() -
+  // a fresh job starts from the REAL walk, not a possibly-stale snapshot.
+  freeBytesCheckedAt_ = 0;
   nextId++;
   return true;
 }
@@ -104,20 +107,61 @@ void PrintQueue::markFormat(int clientId, bool pwgRaster) {
 
 void PrintQueue::write(int clientId, const uint8_t* buf, size_t len) {
   if (clientId < 0 || clientId >= MAX_CONCURRENT_JOBS || !writers[clientId] || !buf || !len) return;
-  // 2.4.11 disk-full guard BEFORE the write (now the ONLY write path,
-  // 2.4.12): the raw pump used to feed writeByte() one byte per call, and
-  // each call ran this guard's usedBytes() - a full filesystem walk over
-  // flash. 512 walks per 512-byte chunk collapsed the receive rate to
-  // ~512 B per 2 s in the field (Windows "ошибки печати" retries, a hot
-  // MCU). writeByte() is gone; one guard check per chunk now.
-  if (freeBytes() <= WRITE_HEADROOM) {
-    writerFailed_[clientId] = true;
-    return;
+  // 2.4.17 receive-speed fix (field report 2): freeBytes() walks the WHOLE
+  // littlefs metadata tree (lfs_fs_size -> lfs_fs_traverse_ - one flash
+  // read per metadata pair, ~2000 pairs on the 8 MB slice). One walk per
+  // 1 KB IPP chunk / per 512 B raw chunk made the spool path the slowest
+  // thing on the box: multi-megabyte Android jobs stalled for tens of
+  // seconds, the phone's IPP client timed out and RST the connection -
+  // "[ipp] Print-Job: 1003620 B - DENIED (truncated transfer)" in the
+  // field log, on every ~1 MB job. Replace the per-chunk walk with an
+  // ACCOUNTING cache: (free bytes at start) - (bytes written) tells the
+  // truth as long as nothing else writes concurrently (nothing does:
+  // all writers run in loop() context), and the walk is refreshed only
+  // once a second / on job boundaries - a full FS is still caught
+  // promptly by endJob()/canStore() at the next second tick.
+  {
+    uint32_t now = millis();
+    if ((int32_t)(now - freeBytesCheckedAt_) >= 1000
+        || freeBytesCache_ == (size_t)-1) {          // first use / stale
+      freeBytesCache_ = freeBytes();
+      freeBytesCheckedAt_ = now;
+    }
+    if (freeBytesCache_ <= WRITE_HEADROOM * 2) {
+      // Near-full zone: the accounting cache drifts against the real FS
+      // (littlefs commits metadata blocks the cache does not count), so a
+      // cache verdict here can lie in BOTH directions - refusing a job
+      // that still fits (host test: healthy spool after the monster job
+      // latched, because the cache said 32 KB while the walk said 37 KB)
+      // or writing past the headroom. Near the floor we pay the real walk
+      // again (this is at most a handful of chunks before the writer
+      // latches for good, and one walk is still cheaper than the old
+      // per-chunk policy).
+      freeBytesCache_ = freeBytes();
+      freeBytesCheckedAt_ = now;
+    }
+    if (freeBytesCache_ <= WRITE_HEADROOM) {
+      // honestly full (cache floor): refuse the chunk, latch the failure.
+      // No writerBytes term here - the cache is ALREADY decremented by
+      // every stored byte above, so adding the slot's written count back
+      // would double-count and let the writer run past the headroom.
+      writerFailed_[clientId] = true;
+      return;
+    }
   }
   size_t w = writers[clientId].write(buf, len);
   if (w < len) writerFailed_[clientId] = true;   // truncated write: flash full
   writerBytes[clientId] += len;
-  if (writerBytes[clientId] % 4096 < len) writers[clientId].flush();  // ~every 4 KB
+  // 2.4.17: keep the cache honest - every stored byte is one flash byte less
+  // (littlefs may overcommit metadata, but the REAL walk runs at least once
+  // a second and at endJob, so drift is bounded and always corrected).
+  if (freeBytesCache_ != (size_t)-1) freeBytesCache_ -= w;
+  // 2.4.17: flush every 32 KB instead of every 4 KB: each flush() syncs the
+  // littlefs metadata chain (a multi-block flash write with an erase wait),
+  // and at 4 KB cadence those syncs were the SECOND stall source in the
+  // receive path. 32 KB bounds a power-cut loss to a page or two of raster
+  // while cutting the sync count 8x.
+  if (writerBytes[clientId] % (32UL * 1024UL) < len) writers[clientId].flush();
 }
 
 // Returns true only if the job was finalized into the queue (renamed to

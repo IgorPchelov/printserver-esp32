@@ -114,19 +114,43 @@ LptStatus ParallelPort::rawStatus() {
   // ERROR "asserted" on an otherwise dead port is the pull-down artifact
   // of the missing printer - honest answer: "не подключен".
   bool everAlive = lineWired(W_SELECT) || lineWired(W_BUSY) || lineWired(W_PE);
+  // 2.4.17 (field report 2): the printer ran out of paper, its PE line
+  // went high - but the panel said "ошибка принтера", and pulling the
+  // last sheet the panel STILL said error while the printer's own lamp
+  // showed nothing: ERROR low was being read at its "empty-socket"
+  // divider level (the same 2.4.16 artifact, now WITH the printer
+  // present) and, being checked FIRST, it masked the genuine PE high.
+  // Two changes: (a) PE outranks ERROR - paper-out is the more specific
+  // operator action and the only one a divider pack can NEVER fake
+  // (HIGH-active, the pack pulls it down); (b) an ERROR that reads low
+  // on a port whose ONLY life was PE is treated as the artifact it is -
+  // wiredMask[ERROR] never sticks (open-collector pulses), so a real
+  // error on a live printer is "printer seen SELECT or BUSY at least
+  // once", which selectEverWired()||BUSY covers.
+  if (pe)             return LptStatus::PAPER_OUT;
   if (err && !everAlive) return LptStatus::UNKNOWN;
   if (err)            return LptStatus::ERROR_STATE;
-  if (pe)             return LptStatus::PAPER_OUT;
   if (!sel)           return LptStatus::OFFLINE;
   if (busy)           return LptStatus::BUSY;
   return LptStatus::ONLINE;
 }
 
 bool ParallelPort::isAccepting() {
+  // 2.4.17: the ERROR check is "line reads HIGH", not "was not asserted" -
+  // with the divider pack and no printer the ERROR node sits ~1.0 V (the
+  // 20k leg beats the ~45k internal pull-up) and reads LOW, which used to
+  // fail isAccepting() on a dead port; the quiet-port fast path and the
+  // writeByteBudget() pre-checks keyed off the same artifact. A port that
+  // has never seen life cannot be "not accepting a byte" - it has no
+  // printer at all. Guard the ERROR/PE terms the same way rawStatus()
+  // does: only a live port can refuse bytes.
+  bool everAlive = lineWired(W_SELECT) || lineWired(W_BUSY) || lineWired(W_PE);
+  bool err = lineWired(W_ERROR)  && digitalRead(PIN_LPT_ERROR)  == LOW
+             && everAlive;       // artifact on a dead port must not block
+  bool pe  = lineWired(W_PE)     && digitalRead(PIN_LPT_PE)     == HIGH;
   return lineWired(W_SELECT) && digitalRead(PIN_LPT_SELECT) == HIGH
-      && digitalRead(PIN_LPT_BUSY)   == LOW
-      && digitalRead(PIN_LPT_ERROR)  == HIGH
-      && digitalRead(PIN_LPT_PE)     == LOW;
+      && digitalRead(PIN_LPT_BUSY) == LOW
+      && !err && !pe;
 }
 
 void ParallelPort::resetPrinter() {
@@ -168,8 +192,17 @@ ParallelPort::WriteResult ParallelPort::writeByteBudget(uint8_t b, uint32_t budg
   // not keep the port in fast-back-to-back mode across a real busy.
   if (digitalRead(PIN_LPT_BUSY) == HIGH) quietStreak = 0;
   while (!isAccepting()) {
-    if (digitalRead(PIN_LPT_ERROR) == LOW || digitalRead(PIN_LPT_PE) == HIGH)
-      return WriteResult::DESELECTED;      // error/paper-out: operator problem
+    // 2.4.17: PE still aborts (paper-out is HIGH-active - only a real
+    // printer can raise it), but a LOW-reading ERROR only aborts on a
+    // port that has seen life (everAlive); the divider artifact on a
+    // dead port would "deselect" every byte and stall a quiet-port
+    // emulator that was printing fine (isAccepting() now clears it too).
+    if (digitalRead(PIN_LPT_PE) == HIGH) return WriteResult::DESELECTED;
+    {
+      bool everAlive = (wiredMask & (W_SELECT | W_BUSY | W_PE)) != 0;
+      if (digitalRead(PIN_LPT_ERROR) == LOW && everAlive)
+        return WriteResult::DESELECTED;    // genuine error on a live port
+    }
     if (digitalRead(PIN_LPT_SELECT) == HIGH) {
       selLow = false;
     } else if (!selLow) {

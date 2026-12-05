@@ -109,6 +109,12 @@ private:
   uint32_t nextId = 1;
   int pending = 0;
   int purgedBoot = 0;        // jobs begin() removed this boot (see purgedAtBoot())
+  // 2.4.17 free-space ACCOUNTING cache (see write()): freeBytes() is a
+  // full littlefs metadata walk - far too slow to run per received chunk.
+  // The cache refreshes at most once a second; write() decrements it by
+  // the bytes it stored so the guard stays honest between refreshes.
+  size_t   freeBytesCache_ = (size_t)-1;  // -1 = not measured yet
+  uint32_t freeBytesCheckedAt_ = 0;
   // rolling job-state registry (jobStateOf/markJobState), oldest replaced
   uint32_t histIds[JOB_HISTORY] = {0};
   uint8_t  histStates[JOB_HISTORY] = {0};

@@ -294,6 +294,17 @@ private:
 
   // One "\x1b*bNW + row bytes" transfer; repeats the row pendRepeats times
   // across successive calls. Returns false when the ring cannot fit it yet.
+  // 2.4.17 (field report): printed output from Android came out INVERTED -
+  // black where the page was white. Root: the CUPS raster bit convention
+  // and the PCL raster bit convention are OPPOSITE for 1-bit data: CUPS
+  // (libcups raster + rastertohp verify) uses 1 = white, 0 = black in
+  // DeviceGray/K space, while the PCL printer marks a DOT where the bit
+  // is 1 (PCL 5 reference, raster graphics: "a bit value of 1 prints a
+  // dot"). finishLine() used to pre-set the row to 0xFF (all white) and
+  // CLEAR bits for dark pixels - exactly backwards: a 1-bit input byte
+  // copied verbatim made every WHITE input bit print a black dot. The
+  // inversion now lives in finishLine() (single site, see comment there):
+  // the row is emitted here VERBATIM in PCL convention.
   bool genRowTransfer() {
     if (ringFree() < pendCmdLen + pendRowLen) return false;
     ringPut((const uint8_t*)pendCmd, pendCmdLen);
@@ -382,15 +393,20 @@ private:
   //  - hdrBpc == 8 (sgray_8): one gray byte per pixel, threshold at 128.
   //  - hdrBpc == 24 (srgb_8): 3 bytes/pixel, luma (BT.601), threshold 128.
   void finishLine() {
+    // 2.4.17 polarity (see genRowTransfer): the PCL row buffer now holds
+    // the PCL bit convention - bit SET (1) = print dot (black), bit CLEAR
+    // (0) = paper white. genRowTransfer() emits it verbatim (no final
+    // inversion anymore - the single inversion lives here, at build time).
     uint32_t outBytes = (hdrW + 7) / 8;
-    for (uint32_t i = 0; i < outBytes; i++) pclRow[i] = 0xFF;   // white default
+    for (uint32_t i = 0; i < outBytes; i++) pclRow[i] = 0x00;   // white default
     if (hdrBpc == 1) {
       // input line is already the packed 1-bit row: (hdrW+7)/8 bytes in
-      // lineBuf, same MSB-first bit order PCL wants - but with 1=white
-      // polarity, and PCL raster rows also use 1=white, so a direct copy
-      // works. Only the length may differ (trailing pad bits).
+      // lineBuf, MSB-first, CUPS polarity 1 = white / 0 = black. PCL wants
+      // the opposite (1 = dot), so invert every byte: black input bits (0)
+      // become 1s that print dots. Trailing pad bits (input 1 = "white")
+      // invert to 0 = no dot - harmless either way, same as before.
       uint32_t inBytes = hdrBytesLine < outBytes ? hdrBytesLine : outBytes;
-      for (uint32_t i = 0; i < inBytes; i++) pclRow[i] = lineBuf[i];
+      for (uint32_t i = 0; i < inBytes; i++) pclRow[i] = (uint8_t)~lineBuf[i];
     } else {
       for (uint32_t x = 0; x < hdrW; x++) {
         uint8_t g;
@@ -401,7 +417,7 @@ private:
                 ? (uint8_t)((lineBuf[o] * 30 + lineBuf[o+1] * 59 + lineBuf[o+2] * 11) / 100)
                 : 0xFF;
         }
-        if (g < 128) pclRow[x >> 3] &= ~(0x80 >> (x & 7));      // dark -> bit
+        if (g < 128) pclRow[x >> 3] |= (0x80 >> (x & 7));       // dark -> dot
       }
     }
     pendCmdLen = (uint8_t)snprintf(pendCmd, sizeof(pendCmd), "\x1b*b%uW", (unsigned)outBytes);

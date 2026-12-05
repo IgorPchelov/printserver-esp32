@@ -136,23 +136,27 @@ int main() {
   // transfer: 64px = 8 bytes/row, header "\x1b*b8W"
   CHECK(s.find("\x1b*b8W") != std::string::npos, "8-byte transfer rows");
 
-  // first data row after the first "\x1b*b8W": all 8 bytes must be 0x00 (black)
+  // first data row after the first "\x1b*b8W": all 8 bytes must be 0xFF
+  // (2.4.17 polarity: input gray 0x00 = black pixel -> PCL bit 1 = DOT,
+  // so a solid black input row emits all-ones bits, 0xFF per byte)
   size_t p = s.find("\x1b*b8W");
   CHECK(p != std::string::npos, "row marker found");
   if (p != std::string::npos) {
     p += 5;
     bool allBlack = true;
-    for (int i = 0; i < 8; i++) if (outBytes[p + i] != 0x00) allBlack = false;
-    CHECK(allBlack, "first (repeated) row is solid black");
+    for (int i = 0; i < 8; i++) if (outBytes[p + i] != 0xFF) allBlack = false;
+    CHECK(allBlack, "first (repeated) row is solid black (bits set = dots)");
     // row 17th (after 16 identical black rows): left half black, right white
     // locate the 17th marker
     size_t q = p;
     for (int r = 0; r < 16; r++) q = s.find("\x1b*b8W", q + 8);
     if (q != std::string::npos) {
       q += 5;
+      // 2.4.17: dark input -> bit SET (dot printed), light -> bit CLEAR.
+      // Left half 0x00 (dark) -> 0xFF bytes; right half white fill -> 0x00.
       bool leftBlack = true, rightWhite = true;
-      for (int i = 0; i < 4; i++) if (outBytes[q + i] != 0x00) leftBlack = false;
-      for (int i = 4; i < 8; i++) if (outBytes[q + i] != 0xFF) rightWhite = false;
+      for (int i = 0; i < 4; i++) if (outBytes[q + i] != 0xFF) leftBlack = false;
+      for (int i = 4; i < 8; i++) if (outBytes[q + i] != 0x00) rightWhite = false;
       CHECK(leftBlack && rightWhite, "literal+fill row: left half black, right half white");
     }
   }
@@ -249,14 +253,15 @@ int main() {
     CHECK(p3 != std::string::npos, "black_1: 8-byte transfer row present");
     if (p3 != std::string::npos) {
       p3 += 5;
-      // first packed byte must be 0xAA verbatim (bit=1 is white in BOTH the
-      // PWG source and the PCL output - no inversion, verified against
-      // OpenPrinting rastertohp.c which fwrites CUPS rows unmodified)
-      CHECK(outBytes[p3] == 0xAA, "black_1: packed byte passed through verbatim");
-      // bytes 1..7 come from the ctl=128 fill: BLACK (0x00) in K space -
-      // the old code filled white and would print near-blank pages
+      // 2.4.17 polarity: the input byte 0xAA (bits 10101010, CUPS 1=white)
+      // must reach PCL INVERTED as 0x55 (bits 01010101, PCL 1=dot) - the
+      // field report's "everything came out inverted" was exactly this
+      // missing inversion. White input bits (1) must NOT print dots.
+      CHECK(outBytes[p3] == (uint8_t)(0xAA ^ 0xFF), "black_1: input byte inverted to PCL dot polarity");
+      // bytes 1..7 come from the ctl=128 fill: BLACK (0x00 in CUPS K space)
+      // -> inverted to 0xFF = all dots: near-solid black row in PCL terms
       bool fillBlack = true;
-      for (int i = 1; i < 8; i++) if (outBytes[p3 + i] != 0x00) fillBlack = false;
+      for (int i = 1; i < 8; i++) if (outBytes[p3 + i] != 0xFF) fillBlack = false;
       CHECK(fillBlack, "black_1: ctl=128 fill is BLACK in K space (CUPS semantics)");
     }
   }
@@ -299,8 +304,9 @@ int main() {
     CHECK(p4 != std::string::npos, "srgb_8: 2-byte transfer row present");
     if (p4 != std::string::npos) {
       p4 += 5;
-      CHECK(outBytes[p4] == 0x00, "srgb_8: black pixels -> black bits");
-      CHECK(outBytes[p4 + 1] == 0xFF, "srgb_8: white pixels -> white bits");
+      // 2.4.17 polarity: dark pixel -> bit SET (dot), light -> bit CLEAR
+      CHECK(outBytes[p4] == 0xFF, "srgb_8: black pixels -> dot bits set");
+      CHECK(outBytes[p4 + 1] == 0x00, "srgb_8: white pixels -> bits clear");
     }
   }
 
@@ -364,7 +370,8 @@ int main() {
     size_t p6 = 0;
     while ((p6 = s6.find(marker6, p6)) != std::string::npos) {
       p6 += marker6.size();
-      for (int i = 0; i < 319; i++) if (outBytes[p6 + i] != 0x00) bad6++;
+      // 2.4.17: black input row -> all bits SET (dots) in the PCL output
+      for (int i = 0; i < 319; i++) if (outBytes[p6 + i] != 0xFF) bad6++;
       rows6++;
     }
     CHECK(rows6 == 2, "Letter black_1: 319-byte transfer rows (full width)");
@@ -407,7 +414,8 @@ int main() {
     size_t p7 = s7.find("\x1b*b1W");
     CHECK(p7 != std::string::npos, "srgb_8 repeat-run: transfer row present");
     if (p7 != std::string::npos)
-      CHECK(outBytes[p7 + 5] == 0x00, "srgb_8 repeat-run: black row decoded");
+      // 2.4.17: black row -> bits SET (dot), 0xFF for a 1-px black row
+      CHECK(outBytes[p7 + 5] == 0xFF, "srgb_8 repeat-run: black row decoded");
   }
 
   // ---------- regression: 600dpi A4 black_1 refused (output-row guard) ------
@@ -488,8 +496,9 @@ int main() {
     CHECK(p9 != std::string::npos, "full-width srgb_8: 310-byte transfer row");
     if (p9 != std::string::npos) {
       p9 += marker9.size();
+      // 2.4.17: black row -> every output bit SET (dots)
       bool allBlack = true;
-      for (int i = 0; i < 310; i++) if (outBytes[p9 + i] != 0x00) allBlack = false;
+      for (int i = 0; i < 310; i++) if (outBytes[p9 + i] != 0xFF) allBlack = false;
       CHECK(allBlack, "full-width srgb_8: whole black row decoded via repeats");
     }
   }

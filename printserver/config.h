@@ -19,7 +19,24 @@
 // it, so anyone can tell which build a flashed box is running. Minor for
 // notable features, patch for small tweaks/fixes.
 #define FIRMWARE_NAME    "ESP Print Server"
-#define FIRMWARE_VERSION "2.4.16"
+#define FIRMWARE_VERSION "2.4.17"
+// 2.4.17 (field report 2): three field symptoms, three roots. (а)
+// ANDROID PRINTS CAME OUT INVERTED (white<->black): CUPS raster 1-bit
+// convention is 1=white/0=black, PCL raster wants 1=dot - finishLine()
+// copied bytes verbatim and SET no bits for dark pixels, so every white
+// input bit printed a dot. The row is now built in PCL convention
+// (1=dot) directly: black_1 bytes inverted, 8/24-bit paths set the bit
+// for dark. (б) PAPER-OUT READ AS "ошибка принтера": the ERROR node at
+// its empty-socket divider level reads LOW even WITH the printer, and
+// 2.4.16 checked it before PE - PE now outranks ERROR (it is HIGH-active,
+// no divider can fake it), and ERROR only aborts accepting/writes on a
+// port that has seen SELECT/BUSY life. (в) ~1 MB ANDROID JOBS DIED AS
+// "DENIED (truncated transfer)": PrintQueue::write() walked the WHOLE
+// littlefs metadata tree per chunk (lfs_fs_size), multi-second stalls
+// -> the phone's IPP client timed out and RST; free space is now an
+// accounting cache (real walk at most 1 s, re-walked near the full
+// floor, decremented per stored byte), flush 4->32 KB. Host suite:
+// 2173 ok / 0 fail.
 // 2.4.16 (field report): divider pack (10k/20k) installed on all five
 // status lines, NO printer on the DB25 - the 20k legs beat the weak ~45k
 // internal pull-ups on the LOW-active lines, ERROR read ~1.0 V = LOW, and
