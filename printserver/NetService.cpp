@@ -4,6 +4,10 @@
                                         // the only reliable source of "which SSID
                                         // are we joining" BEFORE the link is up
 
+// The .ino owns logln/logf; a matching declaration here keeps NetService a
+// self-contained TU (the host stub chain never sees the .ino's prototypes).
+void logln(const String& s);
+
 bool NetService::forcedAp = false;      // static: see NetService.h
 
 String urlDecode(String str) {          // PR #29 (user's fix): %XX and '+' handling
@@ -53,6 +57,16 @@ void NetService::begin() {
   // can render "Подкл. к ХХХ" during the whole join.
   WiFi.begin();                          // connect with saved SSID/pass from NVS
   haveStored = joiningSsid().length() > 0;
+  // 2.5.4 (field report 7): a full-image flash at 0x0 wipes the NVS
+  // partition - WiFi.begin() then fails with ESP_ERR_WIFI_SSID (0x300a,
+  // "SSID is invalid" because there is none) and the field log showed a
+  // bare "connect failed! 0x300a" with no word about what to DO. The
+  // tell line lands here, in begin(), so the very first /log of a
+  // freshly-flashed box explains itself: the setup AP is coming (raised
+  // by waitConnected() which already skips the 20 s wait when
+  // !haveStored) and the credentials must be re-entered ONCE through it.
+  if (!haveStored)
+    logln("[net] NVS пуст (полный образ по USB стирает сохранённый WiFi) - открою точку настройки, введите сеть один раз");
 }
 
 String NetService::joiningSsid() {

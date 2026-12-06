@@ -1,0 +1,202 @@
+ok:   empty queue: hasData false
+ok:   empty queue: pending 0
+ok:   empty queue: payload 0 (not the FS floor)
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   one spooled job: payload counts its bytes
+ok:   one job spooled: pending 1
+ok:   job is ready to print
+ok:   first job id is 1
+ok:   raw job: currentJobIsPwg false
+ok:   round-trip content matches
+ok:   queue empty after full read
+ok:   pending back to 0 after full read
+ok:   payload back to 0 after the job printed
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   reader starts on job 1 (raw)
+ok:   job 1 content intact
+ok:   job boundary: id + isPwg switch to job 2 while it has data
+ok:   job 2 content intact
+ok:   both jobs drained
+ok:   open writer: startJob succeeds
+ok:   open writer: payload counts buffered writer bytes (2.4.8)
+ok:   open writer: endJob stores it
+ok:   finalized .ok: payload still 10
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   stray .tmp created
+ok:   two jobs queued before reboot
+ok:   after reboot: queue is empty (policy)
+ok:   after reboot: pending is 0
+ok:   purgedAtBoot counts .ok + .okw + .tmp
+ok:   purged .okw file gone
+ok:   purged .ok file gone
+ok:   stray .tmp also purged
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   new job got id 10 (past purged 1,2,9)
+ok:   fresh job content intact
+ok:   queue drained
+ok:   reboot on empty queue is a no-op
+ok:   stray .tmp created
+ok:   stale .tmp is not printable
+ok:   stale .tmp removed by begin()
+ok:   startJob for the cancel test
+ok:   cancelled job is not finalized
+ok:   cancelled job is not printable
+ok:   startJob for the empty test
+ok:   empty job is not finalized
+ok:   empty job is not printable
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   two jobs pending
+ok:   read one byte of job 1
+ok:   dropCurrent decrements pending
+ok:   next job after drop
+ok:   pending 0 after draining
+ok:   concurrent writers on slots 0 and 3
+ok:   both finalize
+ok:   slot 0's job is first (raw)
+ok:   job 1 content intact
+ok:   slot 3's job is second (pwg)
+ok:   job 2 content intact
+ok:   startJob for the overflow test
+ok:   overflowed job is NOT finalized (truncated)
+ok:   overflowed job is not printable
+ok:   overflowed job not counted
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   queue healthy after the overflow
+ok:   headroom test: startJob succeeds
+ok:   headroom test: writer starts healthy
+ok:   headroom test: monster write latches failure
+ok:   headroom test: FS never filled to the last block
+ok:   headroom test: writer stopped at/below the headroom
+ok:   headroom test: truncated job discarded
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   queue healthy after the headroom refusal
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   jobId: closed slot reports 0
+ok:   jobId: live writer reports its id
+ok:   jobId: second concurrent slot distinct
+ok:   jobId: never-opened slot reports 0
+ok:   both finalize
+ok:   jobId: back to 0 after endJob
+ok:   jobId: out-of-range slot rejected
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   cancel: three jobs waiting
+ok:   cancel: job 2 removed by id
+ok:   cancel: pending drops to 2
+ok:   cancel: same id gone -> false
+ok:   cancel: id 0 rejected
+ok:   cancel: unknown id -> false
+ok:   cancel: job 1 still first
+ok:   cancel: remaining jobs intact and in order
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   cancel-mid: reader opened on job
+ok:   cancel-mid: job under the reader is refused
+ok:   cancel-mid: pending unchanged
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   cancel: .okw job removable by id
+ok:   cancel: .okw gone from queue
+ok:   registry: unseen id is unknown (0)
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   registry: fresh spool = pending (3)
+ok:   registry: mark processing (5)
+ok:   registry: mark completed (9)
+ok:   registry: other id still unknown
+ok:   registry: window rolls, oldest forgotten
+ok:   registry: newest id still known
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   pushback: job ready
+ok:   pushback: first read = A
+ok:   pushback: replayed byte = A (not lost)
+ok:   pushback: stream continues B, C in order
+ok:   pushback: stream at EOF after C
+ok:   pushback: after EOF no byte is resurrected
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   pushback: next job ready
+ok:   pushback: new job reads X
+ok:   pushback: replay across the boundary stays exact
+ok:   engine cycle: writer opens
+ok:   engine cycle: job finalized
+ok:   engine cycle: doc forces several slices
+ok:   engine cycle: no decode failure
+ok:   engine cycle: exactly ONE completion (2.4.4 cycled forever)
+ok:   engine cycle: terminates well under the cap
+ok:   engine cycle: spool empty at the end
+ok:   engine cycle: spool file actually removed
+ok:   engine cycle: PCL reached the sink
+ok:   engine cycle: 2 pages -> 2 form feeds
+ok:   ram: startJob opens
+ok:   ram: jobId live WITHOUT a flash writer
+ok:   ram: within capacity, not refused
+ok:   ram: payload counts RAM bytes mid-receive
+ok:   ram: endJob finalizes (flush to flash)
+ok:   ram: job counted pending after flush
+ok:   ram: flushed job servable
+ok:   ram: round-trip content exact
+ok:   ram: queue empty after drain
+ok:   ramref: startJob opens
+ok:   ramref: oversize job latches ramRefused
+ok:   ramref: oversize job NOT finalized
+ok:   ramref: nothing servable from the refusal
+ok:   ramref: pending stays 0
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   ramref: queue healthy after the RAM refusal
+ok:   ram-cancel: startJob opens
+ok:   ram-cancel: cancelled job not finalized
+ok:   ram-cancel: pending 0
+ok:   ram-cancel: nothing left to serve
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   ram-cancel: stage slot reusable right after the cancel
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   ram-multi: three jobs pending
+ok:   ram-multi: all three drain in order
+ok:   no-stage: ramSpoolActive false
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   no-stage: flash-direct round-trip intact
+ok:   ram-test: a healthy stage passes
+ok:   ram-test: a pass keeps the RAM spool
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   ram-test: the stage still spools after the test
+ok:   ram-test: aliased stages FAIL the pattern test
+ok:   ram-test: a failure drops every stage
+ok:   ram-test: the failure leaves evidence (slot/offset/want/got)
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   ram-test: flash-direct spool works after a failed test
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   ram-test: a stage holding a job is left alone (passes)
+ok:   ram-test: the job in the stage is intact
+
+ALL QUEUE TESTS PASSED

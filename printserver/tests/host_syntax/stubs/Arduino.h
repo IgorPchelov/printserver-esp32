@@ -160,6 +160,7 @@ class FSClass {
 public:
   bool begin(bool = false) { return true; }
   bool begin(bool, const char*, uint8_t, const char*) { return true; }
+  bool format() { return true; }   // 2.5.4: the staged LittleFS mount probe
   bool mkdir(const char*) { return true; }
   bool remove(const String&) { return true; }
   bool rename(const String&, const String&) { return true; }

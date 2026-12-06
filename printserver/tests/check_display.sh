@@ -109,10 +109,44 @@ class EspClass {
 public:
   uint64_t getEfuseMac() { return 0x1122334455667788ULL; }
   uint32_t getFreeHeap() { return 300000; }
+  size_t getHeapSize() { return 327680; }
+  size_t getPsramSize() { return 8388608; }
+  uint8_t getChipRevision() { return 2; }
+  const char* getChipModel() { return "ESP32-S3"; }
+  uint32_t getFlashChipSize() { return 16777216; }
   void restart() {}
 };
+// the .ino calls the core-level free function, not ESP.'s
+inline bool psramFound() { return false; }
+inline void* ps_malloc(size_t n) { return malloc(n); }
 extern EspClass ESP;
 EOF
+
+cat > "$OUT/fake/Wire.h" <<'WEOF'
+// 2.5.4: the OLED I2C probe surface (StatusDisplay.cpp includes "Wire.h"
+// and finds this file in the same fake dir)
+#pragma once
+#include <Arduino.h>
+class TwoWire {
+public:
+  void begin(int, int) {}
+  void setTimeOut(uint16_t) {}
+  void beginTransmission(uint8_t) {}
+  uint8_t endTransmission() { return 0; }
+};
+extern TwoWire Wire;
+WEOF
+
+cat > "$OUT/fake/esp_system.h" <<'EEOF'
+// 2.5.3/2.5.4: the .ino's flight-recorder include
+#pragma once
+enum esp_reset_reason_t {
+  ESP_RST_POWERON, ESP_RST_SW, ESP_RST_PANIC, ESP_RST_INT_WDT,
+  ESP_RST_TASK_WDT, ESP_RST_WDT, ESP_RST_BROWNOUT, ESP_RST_DEEPSLEEP,
+  ESP_RST_SDIO, ESP_RST_EXT, ESP_RST_UNKNOWN
+};
+inline esp_reset_reason_t esp_reset_reason() { return ESP_RST_POWERON; }
+EEOF
 
 cat > "$OUT/fake/U8g2lib.h" <<'EOF'
 // minimal U8g2 stub: only the calls StatusDisplay.cpp makes
@@ -280,6 +314,8 @@ public:
 class FSClass {
 public:
   bool begin(bool = false) { return true; }
+  bool begin(bool, const char*, uint8_t, const char*) { return true; }
+  bool format() { return true; }   // 2.5.4 staged mount
   bool exists(const char*) { return false; }
   bool mkdir(const char*) { return true; }
   bool rmdir(const char*) { return true; }
@@ -296,6 +332,7 @@ cat > "$OUT/fake/defs.cpp" <<'EOF'
 #include "WiFi.h"
 #include "ESPmDNS.h"
 #include "LittleFS.h"
+#include "Wire.h"
 const uint8_t u8g2_font_6x12_t_cyrillic[1] = {0};
 SerialClass Serial;
 EspClass ESP;

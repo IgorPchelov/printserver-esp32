@@ -86,7 +86,19 @@ public:
   // false -> "Загрузка А из Б" when the transport promised a total (IPP
   // Content-Length), else "Загрузка А...". Values are fmtBytes()-unit'ed.
   static String progressText(bool printing, unsigned long done, unsigned long total);
+  // ---- 2.5.4 OLED diagnostics (field report 7: "экран не работает") ----
+  // begin() PROBES the I2C bus (begin/endTransmission at 0x3C) BEFORE u8g2
+  // is constructed, so a missing/dead/wired-wrong panel is REPORTED instead
+  // of silently rendering into the void all boot. ok() feeds the /log tech
+  // header; statusText() is the one-line Russian verdict for it and for
+  // the web panel row.
+  bool ok() const { return oledOk; }
+  const String& statusText() const { return oledStatus; }
 private:
+  bool probeI2c();                     // true = a device ACKed at OLED_ADDR
+  bool oledOk = false;
+  String oledStatus = "";
+  void render();
   U8G2_SSD1306_128X32_UNIVISION_F_HW_I2C* u8g2 = nullptr;
   UiState state = UiState::BOOT;
   LptStatus printerStatus = LptStatus::UNKNOWN;
@@ -104,5 +116,4 @@ private:
   unsigned long recvDone = 0, recvTotal = 0;
   bool printerProblem = false;       // paper-out/error beats the percent line
   bool dirty = true;
-  void render();
 };

@@ -80,6 +80,15 @@ extern MDNSClass MDNS;
 // ---- U8g2 ----
 #define U8G2_R0 0
 #define U8X8_PIN_NONE (-1)
+// ---- Wire (2.5.4 OLED probe; syntax-check surface only) ----
+class TwoWire {
+public:
+  void begin(int = -1, int = -1) {}
+  void setTimeOut(uint16_t) {}
+  void beginTransmission(uint8_t) {}
+  uint8_t endTransmission() { return 0; }
+};
+extern TwoWire Wire;
 class U8G2 {
 public:
   U8G2(int, int, int, int) {}

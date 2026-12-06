@@ -68,10 +68,17 @@ inline String printProgressText(unsigned long printed, unsigned long total) {
 inline String indexStatusTable(const char* status, const String& netInfo,
                                int pending, unsigned long printed,
                                unsigned long payload, size_t fsTotal,
-                               const char* version, unsigned long jobTotal) {
+                               const char* version, unsigned long jobTotal,
+                               const String& oledStatus = String("")) {
   String flashRow = payload > 0
     ? String("</td></tr><tr><th>Спул (задания во флэше)</th><td>") + fmtBytes(payload)
         + String(" <span class=hint>из ") + fmtBytes((unsigned long)fsTotal) + "</span>"
+    : String("");
+  // 2.5.4 (field report 7): the panel answers "где мой экран" at a glance -
+  // the OLED probe verdict as its own row. An empty string (host tests,
+  // the default) keeps the old row count and HTML byte-for-byte.
+  String oledRow = oledStatus.length()
+    ? String("</td></tr><tr><th>Экран</th><td>") + oledStatus
     : String("");
   return String("<style>.hint{color:#666;font-size:.9em;font-weight:normal}</style>"
        "<table><tr><th>Версия прошивки</th><td>") + version
@@ -80,7 +87,7 @@ inline String indexStatusTable(const char* status, const String& netInfo,
        + "</td></tr><tr><th>Заданий в очереди</th><td>" + String(pending)
        + "</td></tr><tr><th>Напечатано</th><td>" + printProgressText(printed, jobTotal)
        + " <span class=hint>(текущее задание)</span>"
-       + flashRow + "</td></tr></table>";
+       + flashRow + oledRow + "</td></tr></table>";
 }
 
 // ---- index page: print endpoints, one endpoint per table row -------------

@@ -230,6 +230,14 @@ void logTechHeader() {
                 psramVerified ?
                 String("проверка пройдена за ") + String((unsigned)psramTestMs) + " мс" :
                 String("проверка ПРОВАЛЕНА (") + String(queue.ramTestFail()) + ")") + "\n";
+  // 2.5.4 (field report 7, "экран не работает"): the OLED probe ran in
+  // display.begin() (a real I2C ACK check at 0x3C, see StatusDisplay.cpp)
+  // and the header carries its verdict, so the FIRST /log after boot
+  // answers "where is my screen" - found + address, or the exact wiring
+  // suspects. u8g2's own begin() would swallow the failure silently.
+  techHeader += String("экран: ") + (display.ok() ?
+                String("подключён (") + display.statusText() + ")" :
+                String("НЕ НАЙДЕН - ") + display.statusText()) + "\n";
   // into the ring + serial, so even a raw serial session sees it
   int last = 0;
   while (last < (int)techHeader.length()) {
@@ -781,10 +789,16 @@ void handleHttp(WiFiClient c) {
     // compile-time partition guess - see the fsTotal setup note in setup()
     // 2.4.10: for PWG jobs the progress is measured on the INPUT (fed bytes
     // against the job file) - see the badge comment above.
+    // 2.5.4: the panel mirrors the OLED probe verdict as its own row, so
+    // the very first page load of a dark-screen box answers "экран: НЕ
+    // НАЙДЕН - проверь питание и пины 8/9" without a serial monitor.
     body += indexStatusTable(lptStatusName(lpt.status()), net.info(),
                              queue.pendingCount(), engineDoneBytes(),
                              queue.payloadBytes(), fsTotal, FIRMWARE_VERSION,
-                             engineJobBytes);
+                             engineJobBytes,
+                             String("Экран (") + (display.ok() ?
+                               String("подключён") : String("НЕ НАЙДЕН")) + "): "
+                               + display.statusText());
     // print endpoints: one endpoint per row (was one long line the user
     // found hard to read) - see WebPages.h
     body += printEndpointsTable(net.ip());
@@ -1580,8 +1594,42 @@ void setup() {
   // queue open() then errors "File system is not mounted" ~every 7 ms
   // (2.4.13 field report). With the right label the first boot formats
   // the blank slice and mounts it for real.
-  if (!LittleFS.begin(true, "/littlefs", 10, "storage")) {
-    logf("[q] LittleFS mount FAILED: check the partition label\n");
+  // 2.5.4 (field report 7): the first boot of the flashed full image sat
+  // SILENT for 91 s ("не работает") - the blank spool slice needs a one-off
+  // LittleFS format, and begin(true) formats with NO word of warning while
+  // the box looks dead. The mount is now staged honestly:
+  //   1) try WITHOUT formatting first: a healthy filesystem mounts in ~ms
+  //      and the 91 s only ever happen on a truly blank/dirty slice;
+  //   2) only on failure log that a ~90 s one-off format follows (the
+  //      16 MB storage slice = 8064 KiB = 2016 blocks x ~45 ms erase) AND
+  //      latch the OLED/LED state so "подготовка спула ~90 с" is on screen
+  //      while it runs - the format is ONE blocking IDF call, tick() cannot
+  //      pump through it. A reboot DURING the format restarts it from zero
+  //      (each power-cycle also wiped the ledger: the field log's two
+  //      "загрузка #1" lines), which is why the user's two reboots made it
+  //      worse - the log line says exactly that.
+  uint32_t lfsMountT0 = millis();
+  if (LittleFS.begin(false, "/littlefs", 10, "storage")) {
+    logf("[q] LittleFS: смонтирован за %lu мс\n",
+         (unsigned long)(millis() - lfsMountT0));
+  } else {
+    logln("[q] LittleFS: раздел пуст/повреждён - одноразовый формат ~90 с, НЕ выключайте питание");
+    display.setError("подготовка спула ~90 с");
+    display.tick();                         // render NOW: line 2 carries it
+    led.setMode(UiState::WIFI_CONNECTING); // blue blink = alive, working
+    led.tick();
+    uint32_t lfsFmtT0 = millis();
+    bool ok = LittleFS.format();
+    logf("[q] LittleFS: формат занял %lu мс, %s\n",
+         (unsigned long)(millis() - lfsFmtT0),
+         ok ? "готово" : "ОШИБКА формата");
+    if (ok) {
+      if (!LittleFS.begin(false, "/littlefs", 10, "storage"))
+        logln("[q] LittleFS mount FAILED после форматирования\n");
+    } else {
+      logln("[q] LittleFS mount FAILED: check the partition label\n");
+    }
+    display.clearError();                   // back to the normal join story
   }
   fsTotal = LittleFS.totalBytes();       // real mounted size (2.4.8): the web
                                          // "Спул ... из N" hint and the boot

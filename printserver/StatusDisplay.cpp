@@ -7,6 +7,7 @@
 #include "ParallelPort.h"
 #include "NetService.h"      // joiningSsid(), isForcedAp(): wifi state the OLED shows
 #include "WebPages.h"        // fmtBytes(): the same Б/КБ/МБ units as the web panel
+#include "Wire.h"           // 2.5.4: the I2C probe that diagnoses a dead panel
 
 // Triangle-wave scroll offset for a line wider than the 128 px viewport.
 // One period = 2*span half-steps: sweep left to -span (= -(w-128) minus a
@@ -41,7 +42,31 @@ String StatusDisplay::progressText(bool printing, unsigned long done, unsigned l
   return String(buf);
 }
 
+// 2.5.4 (field report 7, "экран не работает"): probe the bus BEFORE the
+// u8g2 object exists. One begin/endTransmission pair at OLED_ADDR: an ACK
+// (0) means a device (hopefully our SSD1306) is on pins SDA/SCL; anything
+// else names the usual wiring suspects in oledStatus. u8g2's own begin()
+// would swallow the failure silently - every later render() just draws into
+// the void and the user sees a dark panel with no hint whether the display,
+// the wiring or the code is at fault. The verdict feeds the /log tech
+// header and the web panel row, so the FIRST log after boot answers
+// "where is my screen". Return codes per the core's Wire.cpp: 0 = ACK,
+// 2 = NACK (ESP_FAIL), 5 = timeout.
+bool StatusDisplay::probeI2c() {
+  Wire.begin(PIN_OLED_SDA, PIN_OLED_SCL);
+  Wire.setTimeOut(50);                   // ms; explicit, the core default is the same
+  Wire.beginTransmission(OLED_ADDR);
+  uint8_t err = Wire.endTransmission();
+  switch (err) {
+    case 0:  oledOk = true;  oledStatus = "найден по адресу 0x3C"; return true;
+    case 2:  oledOk = false; oledStatus = "нет ACK по 0x3C - проверь питание дисплея и пины 8(SDA)/9(SCL)"; return false;
+    case 5:  oledOk = false; oledStatus = "шина не отвечает (таймаут) - проверь провода 8(SDA)/9(SCL)"; return false;
+    default: oledOk = false; oledStatus = "ошибка шины I2C - проверь провода 8(SDA)/9(SCL) и подтяжки"; return false;
+  }
+}
+
 void StatusDisplay::begin() {
+  probeI2c();
   u8g2 = new U8G2_SSD1306_128X32_UNIVISION_F_HW_I2C(U8G2_R0, PIN_OLED_SCL, PIN_OLED_SDA, U8X8_PIN_NONE);
   u8g2->setI2CAddress(OLED_ADDR << 1);
   u8g2->begin();
