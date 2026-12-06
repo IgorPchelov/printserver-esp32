@@ -157,13 +157,30 @@ ok:   ram: flushed job servable
 ok:   ram: round-trip content exact
 ok:   ram: queue empty after drain
 ok:   ramref: startJob opens
-ok:   ramref: oversize job latches ramRefused
-ok:   ramref: oversize job NOT finalized
-ok:   ramref: nothing servable from the refusal
-ok:   ramref: pending stays 0
+ok:   ramref: within stage+flash, not refused
+ok:   ramref: spilled job finalizes
+ok:   ramref: job servable
+ok:   ramref: content exact after spill
+ok:   ramref: pending back to 0 after drain
 ok:   startJob opens a writer
 ok:   endJob finalizes a complete job
-ok:   ramref: queue healthy after the RAM refusal
+ok:   ramref: queue healthy after the spill
+ok:   spill: startJob opens
+ok:   spill: within stage+flash, NOT refused
+ok:   spill: flash writer alive
+ok:   spill: endJob finalizes
+ok:   spill: job pending
+ok:   spill: spilled job servable
+ok:   spill: round-trip exact (stage front + spill tail)
+ok:   spill: queue empty after drain
+ok:   spillfull: startJob opens
+host_littlefs/littlefs/lfs.c:689:error: No more free space 0xb
+ok:   spillfull: capacity exhausted latches a refusal
+ok:   spillfull: job NOT finalized
+ok:   spillfull: nothing servable from the refusal
+ok:   startJob opens a writer
+ok:   endJob finalizes a complete job
+ok:   spillfull: queue healthy after the overflow
 ok:   ram-cancel: startJob opens
 ok:   ram-cancel: cancelled job not finalized
 ok:   ram-cancel: pending 0

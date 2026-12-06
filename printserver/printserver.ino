@@ -809,7 +809,9 @@ void handleHttp(WiFiClient c) {
     // narrow screens it stays out of the way (a <details> does both jobs
     // with zero JS state). Serializing the whole ring per poll is cheap
     // here (4 KB) and keeps the JS dumb.
-    // 2.4.9 buttons (user request): "Сохранить журнал" fetches /log and
+    // 2.4.9 buttons (user request): "Сохранить журнал" fetches
+    // /log/download (2.6.0: the saved file gets the tech header FIRST -
+    // see the endpoint; the on-screen /log poll stays header-free) and
     // hands it to the browser as a DOWNLOADED .txt (Blob + a temporary
     // object URL - a click on a plain /log link would navigate away from
     // the panel and many mobile browsers render it inline instead); the
@@ -829,7 +831,7 @@ void handleHttp(WiFiClient c) {
             "setTimeout(lp,2000);}).catch(()=>setTimeout(lp,5000));}"
             "lp();"
             "document.getElementById('savelog').onclick=function(){"
-            "fetch('/log').then(r=>r.text()).then(t=>{"
+            "fetch('/log/download').then(r=>r.text()).then(t=>{"
             "var b=new Blob([t],{type:'text/plain'});"
             "var a=document.createElement('a');"
             "a.href=URL.createObjectURL(b);"
@@ -859,19 +861,45 @@ void handleHttp(WiFiClient c) {
     // first. Served as text/plain: the index page's fetch() drops it into
     // a <pre> verbatim, and a desktop browser (curl / "открыть в новой
     // вкладке") shows the same story without the panel chrome.
-    // 2.5.1: the TECH HEADER goes FIRST on every fetch (user request:
-    // "в начале лога нужна вся техническая информация") - ring eviction
-    // can never hide the version/PSRAM/spool-mode again, because the
-    // header is re-attached here, not just logged once at boot.
+    // 2.6.0 (field report 9, user request): the tech header is NOT
+    // prepended here anymore - "когда я нажимаю кнопку Сохранить журнал, то
+    // в сохраняемом файле эта информация добавляется в начало файла
+    // принудительно всегда" was the exact complaint, and /log is what the
+    // panel polls every 2 s, so the header used to arrive dozens of times
+    // per minute. The header IS in the ring already (logged once at boot
+    // by logTechHeader()), so a fetch of the ring shows it exactly once
+    // - at boot, at the top, like a header should. Ring eviction can eat
+    // it on a long session; that is honest - it was there once. The
+    // "Сохранить журнал" button goes to /log/download (below) which DOES
+    // force the header first, so a SAVED file always starts with the box
+    // identity even after the ring evicted the boot banner.
     // 2.5.3: STREAMED in chunks, never assembled in one buffer - the
     // 2.5.1 handler held an 8193-byte array on the loop task's stack and
     // that stack is 8192 bytes (CONFIG_ARDUINO_LOOP_STACK_SIZE); the
     // panel polls /log every 2 s, so the first poll after WiFi came up
-    // overflowed it. The panel's "Сохранить журнал" button saves exactly
-    // this response into a file, so the saved log starts with the device
-    // data too.
-    static const char sep[] = "=== журнал ===\n";
+    // overflowed it.
     const size_t from = logRing.lineStart();     // first COMPLETE line
+    const size_t total = logRing.usedBytes();
+    c.printf("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
+             "Connection: close\r\nContent-Length: %u\r\n\r\n",
+             (unsigned)(total - from));
+    char chunk[256];
+    for (size_t pos = from; pos < total; ) {
+      size_t n = logRing.copyChunk(chunk, pos, sizeof(chunk));
+      if (n == 0) break;                        // defensive: nothing more
+      c.write((const uint8_t*)chunk, n);
+      pos += n;
+    }
+    c.stop();
+  } else if (method == "GET" && path == "/log/download") {
+    // 2.6.0: the SAVED log (the panel's "Сохранить журнал" button): tech
+    // header FIRST, then the separator, then the ring - exactly the file
+    // layout the user asked for originally ("в сохраняемом файле эта
+    // информация добавляется в начало файла"), while /log itself stays
+    // header-free. Same streaming discipline as /log (no assembled
+    // buffer on the 8 KB loop stack).
+    static const char sep[] = "=== журнал ===\n";
+    const size_t from = logRing.lineStart();
     const size_t total = logRing.usedBytes();
     c.printf("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
              "Connection: close\r\nContent-Length: %u\r\n\r\n",
@@ -881,7 +909,7 @@ void handleHttp(WiFiClient c) {
     char chunk[256];
     for (size_t pos = from; pos < total; ) {
       size_t n = logRing.copyChunk(chunk, pos, sizeof(chunk));
-      if (n == 0) break;                        // defensive: nothing more
+      if (n == 0) break;
       c.write((const uint8_t*)chunk, n);
       pos += n;
     }
@@ -1501,7 +1529,10 @@ void handleIpp(WiFiClient c) {
         recvBytes = hdrAte + (uint32_t)spoolBytes;   // badge/[dbg]/OLED pulse while spooling
         }
         if (full) logln("[ipp] спул переполнен: задание отброшено (не влезло во флэш)");
-        if (ramOver) logln("[ipp] задание больше ОЗУ-спула: увеличьте не получится, увы - разбейте документ");
+        // 2.6.0: ramRefused now fires only when flash itself refused the
+        // spill (stage filled + flash full/exhausted) - the wording says
+        // the real limit: stage + flash together.
+        if (ramOver) logln("[ipp] задание больше спула (ОЗУ 1792 КБ + флэш 8064 КБ): разбейте документ");
         recvTotal = 0;                  // 2.4.15: finalize clears the promise;
         recvBytes = 0;                  // 2.5.1: ...and the OLED line goes quiet
         // (log5 symptom "Написано на экране загрузка 0 чего-то байт": after a
@@ -1517,7 +1548,7 @@ void handleIpp(WiFiClient c) {
                       opId == 0x0006 ? "Send-Document" : "Print-Job",
                       (unsigned)spoolBytes, (unsigned)jid,
                       truncated ? " - DENIED (truncated transfer)" :
-                      ramOver ? " - DENIED (больше ОЗУ-спула)" :
+                      ramOver ? " - DENIED (больше ОЗУ+флэш спула)" :
                       stored ? " stored" : " DENIED");
         // IDLE only from RECEIVING - see the slot-taking comment above: never
         // clobber PRINTING, or the running job's decoder restarts mid-file.
@@ -1915,13 +1946,13 @@ void loop() {
         // chunk; its short-write path (w < len) still latches
         // writerFailed_ for endJob() to discard the truncated job.
         queue.write(i, buf, (size_t)n);
-        // 2.5.1: the RAW path must honour the RAM refusal exactly like the
-        // IPP path (log5: a raw/PCL job bigger than the RAM stage would be
-        // silently discarded by endJob() with only the 2.4.11 flash
-        // overflow text). Stop draining, name the reason, drop the job.
+        // 2.5.1: the RAW path must honour the spool refusal exactly like
+        // the IPP path. 2.6.0 note: jobs bigger than the RAM stage now
+        // SPILL to flash (see PrintQueue::write) and only die here when
+        // stage AND flash together are exhausted - the wording says both.
         if (queue.ramRefused(i)) {
           queue.endJob(i, true);
-          logln("[raw] задание больше ОЗУ-спула - соединение закрыто, задание отброшено");
+          logln("[raw] задание больше спула (ОЗУ 1792 КБ + флэш 8064 КБ) - соединение закрыто, задание отброшено");
           rawClients[i].stop();
           rawActive[i] = false;
           rawDead[i] = false;

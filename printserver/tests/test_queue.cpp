@@ -568,7 +568,10 @@ int main() {
       free(stage);
     }
 
-    // -- (b) bigger than the stage: refused honestly, queue healthy --
+    // -- (b) bigger than the stage (2.6.0: SPILLS to flash, no refusal) --
+    // 2.5.0 refused honestly; 2.6.0 the same write spills (b2 below pins
+    // the full contract). This block keeps the OLD shape but pins the
+    // NEW verdict: within stage+flash capacity the job finalizes.
     lfsGlueFormat();
     {
       PrintQueue q;
@@ -578,14 +581,64 @@ int main() {
       CHECK(q.startJob(0), "ramref: startJob opens");
       std::string doc(2560, 'z');
       q.write(0, (const uint8_t*)doc.data(), doc.size());
-      CHECK(q.ramRefused(0), "ramref: oversize job latches ramRefused");
-      CHECK(!q.endJob(0, false), "ramref: oversize job NOT finalized");
-      CHECK(!q.hasData(), "ramref: nothing servable from the refusal");
-      CHECK(q.pendingCount() == 0, "ramref: pending stays 0");
-      // the queue still works after the refusal:
+      CHECK(!q.ramRefused(0), "ramref: within stage+flash, not refused");
+      CHECK(q.endJob(0, false), "ramref: spilled job finalizes");
+      CHECK(q.hasData(), "ramref: job servable");
+      CHECK(drain(q) == doc, "ramref: content exact after spill");
+      CHECK(q.pendingCount() == 0, "ramref: pending back to 0 after drain");
+      // the queue still works after the spill:
       spool(q, 0, "after-ramref", false);
       CHECK(q.hasData() && drain(q) == "after-ramref",
-            "ramref: queue healthy after the RAM refusal");
+            "ramref: queue healthy after the spill");
+      free(stage);
+    }
+
+    // -- (b2) 2.6.0 SPILL: a job bigger than the stage spills to flash
+    // and still finalizes; the spilled+staged bytes round-trip in order
+    // (stage holds the FIRST cap bytes, the .tmp writer takes the rest).
+    {
+      lfsGlueFormat();
+      PrintQueue q;
+      q.begin();
+      uint8_t* stage = (uint8_t*)malloc(1024);
+      q.testInstallStage(0, stage, 1024);
+      CHECK(q.startJob(0), "spill: startJob opens");
+      std::string doc(2560, 'z');          // stage 1024 + spill 1536
+      q.write(0, (const uint8_t*)doc.data(), doc.size());
+      CHECK(!q.ramRefused(0), "spill: within stage+flash, NOT refused");
+      CHECK(!q.writerFailed(0), "spill: flash writer alive");
+      CHECK(q.endJob(0, false), "spill: endJob finalizes");
+      CHECK(q.pendingCount() == 1, "spill: job pending");
+      CHECK(q.hasData(), "spill: spilled job servable");
+      std::string out = drain(q);
+      CHECK(out == doc, "spill: round-trip exact (stage front + spill tail)");
+      CHECK(!q.hasData(), "spill: queue empty after drain");
+      free(stage);
+    }
+
+    // -- (b3) stage AND flash exhausted: the honest refusal, queue healthy --
+    lfsGlueFormat();
+    {
+      PrintQueue q;
+      q.begin();
+      uint8_t* stage = (uint8_t*)malloc(64);
+      q.testInstallStage(0, stage, 64);
+      CHECK(q.startJob(0), "spillfull: startJob opens");
+      // fill flash until the spill writer latches: 512-KiB chunks until
+      // writerFailed/ramRefused flips (host littlefs slice is small).
+      std::string chunk(64 * 1024, 'x');
+      for (int i = 0; i < 64; i++) {
+        q.write(0, (const uint8_t*)chunk.data(), chunk.size());
+        if (q.writerFailed(0) || q.ramRefused(0)) break;
+      }
+      CHECK(q.writerFailed(0) || q.ramRefused(0),
+            "spillfull: capacity exhausted latches a refusal");
+      CHECK(!q.endJob(0, false), "spillfull: job NOT finalized");
+      CHECK(!q.hasData(), "spillfull: nothing servable from the refusal");
+      // queue still healthy after the monster:
+      spool(q, 0, "after-spillfull", false);
+      CHECK(q.hasData() && drain(q) == "after-spillfull",
+            "spillfull: queue healthy after the overflow");
       free(stage);
     }
 

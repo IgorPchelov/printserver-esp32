@@ -65,12 +65,22 @@ public:
   // bare running count. setPrinterProblem() lets the per-printer status
   // text ("нет бумаги") win over the percent line - the operator needs
   // the reason, not the fraction, when intervention is required.
+  // 2.6.0 (field report 9): the setters NO LONGER touch `dirty`. The old
+  // "if changed -> dirty = true" re-rendered the panel on EVERY loop()
+  // pass whenever the numerator moved - which during a print/receive is
+  // EVERY pass, and render() is a full 512-byte I2C frame (~40-50 ms with
+  // the pin fix from 2.5.5 actually sending it). The loop then never got
+  // around to the spool/engine: the field logs measured ~1.5 KiB per
+  // 2-second [dbg] pulse (~750 B/s) where the socket path ran 200+ KiB/s,
+  // and the web panel froze mid-job ("веб-интерфейс не реагирует") - the
+  // box was redrawing its own screen instead of serving. tick()'s own
+  // OLED_UPDATE_MS cadence (250 ms) is the single render rhythm now; the
+  // numbers on line 2 update at that cadence, 4x per second, which is
+  // exactly how fast a human can read them anyway.
   void setPrintProgress(unsigned long done, unsigned long total) {
-    if (printDone != done || printTotal != total) dirty = true;
     printDone = done; printTotal = total;
   }
   void setRecvProgress(unsigned long done, unsigned long total) {
-    if (recvDone != done || recvTotal != total) dirty = true;
     recvDone = done; recvTotal = total;
   }
   void setPrinterProblem(bool p) { printerProblem = p; }
