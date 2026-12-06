@@ -130,6 +130,7 @@ cat > "$OUT/fake/Wire.h" <<'WEOF'
 class TwoWire {
 public:
   void begin(int, int) {}
+  void end() {}                    // 2.5.5: released before u8g2 re-inits the bus
   void setTimeOut(uint16_t) {}
   void beginTransmission(uint8_t) {}
   uint8_t endTransmission() { return 0; }

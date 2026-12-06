@@ -67,7 +67,28 @@ bool StatusDisplay::probeI2c() {
 
 void StatusDisplay::begin() {
   probeI2c();
-  u8g2 = new U8G2_SSD1306_128X32_UNIVISION_F_HW_I2C(U8G2_R0, PIN_OLED_SCL, PIN_OLED_SDA, U8X8_PIN_NONE);
+  // 2.5.5 (field report 8, "экран не горит" на 2.5.4 при "найден по адресу
+  // 0x3C"): сам ДИАГНОЗ 2.5.4 был верный - панель действительно ACKала на
+  // 0x3C, - но конструктор u8g2 получал пины в НЕПРАВИЛЬНЫХ РОЛЯХ.
+  // Сигнатура vendored U8g2 2.35.30 (U8g2lib.h:5853):
+  //   U8G2_SSD1306_128X32_UNIVISION_F_HW_I2C(rotation, reset, clock, data)
+  // а вызов был  (R0, PIN_OLED_SCL=9, PIN_OLED_SDA=8, NONE):
+  //   reset = 9 (провод SCL!), clock = 8, data = NONE.
+  // Два следствия. (1) u8x8_gpio_and_delay_arduino в GPIO_INIT ставит
+  // pinMode(9, OUTPUT) и делает reset-импульс 1/0/1 - GPIO9 это наш SCL.
+  // (2) в u8x8_byte_arduino_hw_i2c BYTE_INIT условие
+  // "data != U8X8_PIN_NONE" ложно, поэтому Wire.begin() вызывается БЕЗ
+  // пинов - шина уезжает на дефолты варианта платы (esp32_s3r8n16:
+  // SDA=17/SCL=18, а это PIN_LPT_SELECT/PIN_LPT_ERROR из config.h:459).
+  // Рендер уходил на несуществующую шину, каждая endTransmission ждала
+  // таймаут, экран оставался чёрным, а бут полз. Правильный порядок
+  // (reset=NONE, clock=SCL, data=SDA) заставляет u8g2 самому вызвать
+  // Wire.begin(SDA, SCL) в BYTE_INIT. Probe уже поднял Wire.begin(8,9) -
+  // Wire.end() перед конструктором гарантирует чистый BYTE_INIT с нашими
+  // пинами (повторный begin на живой шине в ранних ядрах давал бы лишь
+  // log_w 'Bus already started').
+  Wire.end();
+  u8g2 = new U8G2_SSD1306_128X32_UNIVISION_F_HW_I2C(U8G2_R0, U8X8_PIN_NONE, PIN_OLED_SCL, PIN_OLED_SDA);
   u8g2->setI2CAddress(OLED_ADDR << 1);
   u8g2->begin();
   u8g2->setFontMode(1);
