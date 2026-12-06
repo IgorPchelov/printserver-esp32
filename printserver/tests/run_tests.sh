@@ -22,8 +22,9 @@ echo "== PrintQueue tests (real littlefs in RAM) =="
 g++ -std=c++17 -w -I. -Ihost_littlefs -o test_queue \
     test_queue.cpp ../PrintQueue.cpp host_littlefs/glue.cpp \
     -x c host_littlefs/littlefs/lfs.c \
-    -x c host_littlefs/littlefs/lfs_util.c -x none && ./test_queue 2>&1 \
-    | grep -v "littlefs/lfs.c:.*error:" || rc=1
+    -x c host_littlefs/littlefs/lfs_util.c -x none || rc=1
+{ ./test_queue > test_queue.out 2>&1; qst=$?; \
+  grep -v "littlefs/lfs.c:.*error:" test_queue.out; [ $qst -eq 0 ] || rc=1; }
 
 echo "== IPP transport body tests =="
 g++ -std=c++17 -w -I. -o test_ippbody \
@@ -48,9 +49,16 @@ echo "== LogRing (web debug log) tests =="
 g++ -std=c++17 -w -I. -I.. -o test_logring \
     test_logring.cpp && ./test_logring || rc=1
 
+echo "== Boot ledger / boot gate tests (2.5.3) =="
+g++ -std=c++17 -w -I. -I.. -o test_bootledger \
+    test_bootledger.cpp && ./test_bootledger || rc=1
+g++ -std=c++17 -w -I. -I.. -Ihost_syntax/stubs -o test_bootgate \
+    test_bootgate.cpp ../BootGate.cpp host_syntax/stubs/stub_globals.cpp && \
+    ./test_bootgate || rc=1
+
 echo "== firmware syntax check =="
 for f in printserver.ino ParallelPort.cpp PrintQueue.cpp NetService.cpp \
-         StatusDisplay.cpp StatusLed.cpp IppBody.cpp; do
+         StatusDisplay.cpp StatusLed.cpp IppBody.cpp BootGate.cpp; do
   g++ -std=c++17 -fsyntax-only -I host_syntax/stubs -x c++ "../$f" || rc=1
 done
 echo "syntax check done (no output above = clean)"

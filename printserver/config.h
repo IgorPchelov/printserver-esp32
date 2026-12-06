@@ -19,7 +19,50 @@
 // it, so anyone can tell which build a flashed box is running. Minor for
 // notable features, patch for small tweaks/fixes.
 #define FIRMWARE_NAME    "ESP Print Server"
-#define FIRMWARE_VERSION "2.5.1"
+#define FIRMWARE_VERSION "2.5.3"
+// 2.5.3 (field report 6 + its 2.5.2 serial log): BOTH crashes of the
+// 2.5.x line were bugs of OURS, found by disassembling the shipped ELFs.
+// The board and its PSRAM were never at fault - the "silicon-level PSRAM
+// misbehaviour" suspect of 2.5.2 is withdrawn.
+// (1) 2.5.1: the /log handler copied the ring into an 8193-byte array on
+// the Arduino loop task's stack. That stack is 8192 bytes
+// (CONFIG_ARDUINO_LOOP_STACK_SIZE) and the panel polls /log every 2 s:
+// the first poll after WiFi came up overflowed the stack, and the open
+// browser tab repeated the request after every reboot - the "boot loop"
+// with the LED reaching CONNECTED each time. /log is now STREAMED in
+// 256-byte pieces; nothing bigger than a line goes onto that stack.
+// (2) 2.5.2: psramVerify() read PSRAM at SOC_EXTRAM_DATA_LOW
+// (0x3D000000). The core registers an 8 MiB PSRAM at 0x3E000000 - size =
+// 0x3D800000 (esp_spiram_add_to_heapalloc in the shipped image is
+// literally `l32r 3E000000; sub`), so the probe hit unmapped space:
+// cache error, a panic handler that can only spin (the watchdog's
+// Saved PC 0x4201bedf is the `j self` at panic_handler.c:148), then the
+// task-watchdog reset. The raw probe is gone. PSRAM is now tested only
+// through stages the heap really handed out: PrintQueue::selfTestRamSpool
+// () writes an address-dependent pattern into every word of every stage
+// and then reads it all back - two stages aliasing one cell, stuck bits
+// or missing ranges fail here (slot/offset/want/got in the log). A failed
+// test drops the RAM spool for that boot; the box prints from flash.
+// (3) The 2.5.2 "boot watchtower" never worked: it counted boots in
+// RTC_DATA_ATTR variables, which the start-up code restores from flash at
+// EVERY boot (the field log read "#1" each time), and its downgrade flag
+// was set only AFTER queue.begin() had already taken the stages.
+// Replaced by BootLedger.h: a CRC-protected record in RTC_NOINIT memory
+// (kept across every reset except power loss) holding the stage and the
+// uptime of the boot that wrote it. The next boot logs how the previous
+// one ended ("ОБОРВАЛАСЬ: стадия ..., N мс"). Two crash-ends in a row
+// switch the box to SAFE MODE: PSRAM is not added to the heap at all
+// (BootGate.cpp holds back the IDF's registration and decides at the
+// start of setup(), where esp_reset_reason() is already valid - the
+// first 2.5.3 build decided inside the IDF hook and would have read
+// ESP_RST_UNKNOWN there, i.e. counted EVERY boot as a crash), and the
+// spool runs flash-direct - the configuration 2.4.17 proved here. A
+// power cycle empties the ledger and a reboot from the panel clears the
+// count, so the next boot tries PSRAM again.
+// The device information (tech header) stays the FIRST thing in every
+// /log response: the panel's "Сохранить журнал" button saves exactly that
+// response into a file, so the saved log starts with the device data
+// (user request) - and it now carries the flight-recorder lines too.
 // 2.5.1 (field report 5, log5 ON 2.5.0 - the PSRAM never engaged): the
 // 1 837 696 B job died as "DENIED (truncated transfer)" AGAIN, and the
 // log had neither the "[q] ОЗУ-спул" banner nor any "больше ОЗУ-спула"

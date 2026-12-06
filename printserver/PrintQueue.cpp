@@ -1,6 +1,7 @@
 /* PrintQueue.cpp - see PrintQueue.h. Part of the GPLv3 port of printserver-esp8266. */
 #include "PrintQueue.h"
 #include "config.h"
+#include <stdio.h>                      // 2.5.3: snprintf for ramTestFail_
 
 String PrintQueue::jobPath(uint32_t id, bool finalized) const {
   String p = QUEUE_FILES_PREFIX;
@@ -8,6 +9,59 @@ String PrintQueue::jobPath(uint32_t id, bool finalized) const {
   if (finalized) p += ".ok";
   else p += ".tmp";
   return p;
+}
+
+// 2.5.3 PSRAM self-test - see PrintQueue.h. Two sweeps on purpose: FILL
+// every stage first, then READ them all back. A spot check per stage cannot
+// see two stages aliasing one buffer (both would pass individually); with
+// the address-dependent pattern an aliased cell holds the value of whoever
+// wrote LAST, and the read-back of the other slot names the offset.
+bool PrintQueue::selfTestRamSpool() {
+  ramHealthy_ = true;
+  ramTestFail_[0] = 0;
+  // a job is receiving into a stage right now: touching it would corrupt
+  // the transfer. The 2.5.3 call site runs this right after begin(), but
+  // the contract is checked anyway (a host test pins it).
+  for (int s = 0; s < MAX_CONCURRENT_JOBS; s++)
+    if (stageBuf_[s] && stageLen_[s]) return true;
+  const uint32_t salt[MAX_CONCURRENT_JOBS] = {0x9E3779B9u, 0x7F4A7C15u, 0x94D049BBu, 0x2545F491u};
+  for (int s = 0; s < MAX_CONCURRENT_JOBS; s++) {          // sweep one: fill
+    if (!stageBuf_[s] || stageCap_ == 0) continue;
+    for (size_t i = 0; i + 4 <= stageCap_; i += 4) {
+      const uint32_t addr = (uint32_t)(uintptr_t)(stageBuf_[s] + i);
+      const uint32_t v = 0xA5000000u ^ (uint32_t)(i * 2654435761u) ^ salt[s] ^ (addr * 0x21u);
+      memcpy(stageBuf_[s] + i, &v, 4);
+    }
+  }
+  for (int s = 0; s < MAX_CONCURRENT_JOBS && ramHealthy_; s++) {   // sweep two: verify
+    if (!stageBuf_[s] || stageCap_ == 0) continue;
+    for (size_t i = 0; i + 4 <= stageCap_ && ramHealthy_; i += 4) {
+      const uint32_t addr = (uint32_t)(uintptr_t)(stageBuf_[s] + i);
+      const uint32_t want = 0xA5000000u ^ (uint32_t)(i * 2654435761u) ^ salt[s] ^ (addr * 0x21u);
+      uint32_t got = 0;
+      memcpy(&got, stageBuf_[s] + i, 4);
+      if (got != want) {
+        snprintf(ramTestFail_, sizeof(ramTestFail_), "slot=%d off=0x%08x want=%08x got=%08x",
+                 s, (unsigned)i, (unsigned)want, (unsigned)got);
+        ramHealthy_ = false;
+      }
+    }
+  }
+  if (!ramHealthy_) {
+    // drop every stage: this boot must not spool into memory that cannot
+    // hold a pattern. free() only ONCE per distinct pointer (the aliasing
+    // case hands two slots the same buffer), null the pointers after.
+    for (int i = 0; i < MAX_CONCURRENT_JOBS; i++) {
+      bool same = false;
+      for (int j = 0; j < i; j++)
+        if (stageBuf_[j] == stageBuf_[i]) same = true;      // compare against LIVE pointers
+      if (stageBuf_[i] && !same) free(stageBuf_[i]);
+    }
+    for (int i = 0; i < MAX_CONCURRENT_JOBS; i++) { stageBuf_[i] = nullptr; stageLen_[i] = 0; }
+    stageCap_ = 0;
+    ramSpoolAllowed_ = false;
+  }
+  return ramHealthy_;
 }
 
 void PrintQueue::begin() {
@@ -37,7 +91,12 @@ void PrintQueue::begin() {
   // returning 0 while psramFound() is true happens on cores where the
   // heap accounting lags - the ladder handles that too (0 stages).
   stageCap_ = 0;
-  if (psramFound()) {
+  // 2.5.2 gate: the boot watchtower (printserver.ino bootWatch()) may
+  // have flagged this boot - a reboot streak or a failed PSRAM pattern
+  // verify. Then skip the ladder entirely: psramFound() stays true but
+  // the queue runs flash-direct, the 2.4.17-proven path. The tech
+  // header and [q] banner name the reason, so this silence is honest.
+  if (psramFound() && ramSpoolAllowed_) {
     const size_t psTotal = (size_t)ESP.getPsramSize();
     int slots = 0;
     while (slots < MAX_CONCURRENT_JOBS &&

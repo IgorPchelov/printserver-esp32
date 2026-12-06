@@ -95,6 +95,40 @@ int main() {
   CHECK(n > strlen(last) && strncmp(out + n - strlen(last) - 1, last, strlen(last)) == 0,
         "logring: newest line is the last appended (line 499)");
 
+  // ---- 2.5.3 streaming surface (the /log handler) ----
+  r.clear();
+  r.append("AAAA", 4);                  // this line will be evicted whole
+  r.append("BBB", 3);
+  r.append("CCC", 3);
+  // 4+1 + 3+1 + 3+1 = 13 <= 128: nothing evicted yet, lineStart is 0
+  CHECK(r.lineStart() == 0, "logring: no eviction yet - lineStart is 0");
+  for (int i = 0; i < 40; i++) r.append("DDDD", 4);   // pushes AAAA out
+  CHECK(r.lineStart() > 0, "logring: lineStart skips the cut-off head line after eviction");
+  // streaming the ring from lineStart must equal reading it whole
+  size_t from = r.lineStart();
+  size_t total = r.usedBytes();
+  // stream from the first COMPLETE line: the '\\n' boundaries must hold
+  char streamed[256];
+  size_t sn = 0;
+  for (size_t pos = from; pos < total; ) {
+    char chunk[16];
+    size_t c = r.copyChunk(chunk, pos, sizeof(chunk));
+    if (c == 0) break;
+    if (sn + c <= sizeof(streamed)) { memcpy(streamed + sn, chunk, c); sn += c; }
+    pos += c;
+  }
+  n = r.copyOut(out, sizeof(out) - 1); out[n] = 0;
+  // compare with the same region via copyOut: from..total
+  CHECK(sn == total - from &&
+        memcmp(streamed, out + from, total - from) == 0,
+        "logring: copyChunk stream equals copyOut read from lineStart");
+  CHECK(streamed[0] == 'D' && streamed[sn - 1] == '\n',
+        "logring: the stream ends on a line terminator");
+  CHECK(r.copyChunk(out, total, sizeof(out)) == 0,
+        "logring: copyChunk past the end copies nothing");
+  r.clear();
+  CHECK(r.lineStart() == 0, "logring: clear resets the eviction flag");
+
   printf("%s: %s (%d failures)\n", fails ? "FAILED" : "PASSED", __FILE__, fails);
   return fails ? 1 : 0;
 }

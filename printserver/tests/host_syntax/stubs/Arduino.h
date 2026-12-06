@@ -104,6 +104,34 @@ public:
   size_t getHeapSize() { return 0; }
   void restart() {}                       // OTA path: ESP.restart() after Update.end
 };
+
+// Reset-reason surface for the flight recorder (BootGate.cpp /
+// printserver.ino). The test chooses the reason of the boot it simulates
+// (test_bootgate.cpp); host default is ESP_RST_POWERON.
+enum esp_reset_reason_t_stub {
+  ESP_RST_POWERON, ESP_RST_SW, ESP_RST_PANIC, ESP_RST_INT_WDT,
+  ESP_RST_TASK_WDT, ESP_RST_WDT, ESP_RST_BROWNOUT, ESP_RST_DEEPSLEEP,
+  ESP_RST_SDIO, ESP_RST_EXT, ESP_RST_UNKNOWN
+};
+#define ESP_RST_POWERON ESP_RST_POWERON
+#define ESP_RST_SW ESP_RST_SW
+#define ESP_RST_PANIC ESP_RST_PANIC
+#define ESP_RST_INT_WDT ESP_RST_INT_WDT
+#define ESP_RST_TASK_WDT ESP_RST_TASK_WDT
+#define ESP_RST_WDT ESP_RST_WDT
+#define ESP_RST_BROWNOUT ESP_RST_BROWNOUT
+#define ESP_RST_DEEPSLEEP ESP_RST_DEEPSLEEP
+#define ESP_RST_SDIO ESP_RST_SDIO
+#define ESP_RST_EXT ESP_RST_EXT
+inline esp_reset_reason_t_stub& hostResetReason() {
+  static esp_reset_reason_t_stub r = ESP_RST_POWERON;
+  return r;
+}
+inline esp_reset_reason_t_stub esp_reset_reason() { return hostResetReason(); }
+// The flight recorder lives in .rtc_noinit on the target (BootGate.cpp);
+// on the host it is plain storage the test fills with garbage itself.
+#define RTC_NOINIT_ATTR
+#define RTC_DATA_ATTR
 extern EspClass ESP;
 
 // 2.4.18 PSRAM-only allocation; on the host it is plain malloc (tests

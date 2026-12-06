@@ -32,6 +32,10 @@
 #include <ESPmDNS.h>
 #include <LittleFS.h>
 #include <Update.h>                     // OTA: write the uploaded bin into the
+#include <esp_system.h>                // 2.5.3 flight recorder: esp_reset_reason()
+// 2.5.3 flight recorder: the ledger's ESP32 glue (PSRAM gate + the one
+// instance) lives in BootGate.cpp so the Arduino prototype generator
+// cannot touch the extern "C" linker hook it needs.
                                         // idle app slot, then reboot into it
 #include "config.h"
 #include "ParallelPort.h"
@@ -43,6 +47,8 @@
 #include "WebPages.h"
 #include "IppBody.h"
 #include "LogRing.h"
+#include "BootLedger.h"
+#include "BootGate.h"
 
 ParallelPort lpt;
 StatusDisplay display;
@@ -99,6 +105,77 @@ void logf(const char* fmt, ...) {
 
 size_t fsTotal = 0;
 
+// ---------------- flight recorder (2.5.3, field report 6) ----------------
+// See BootLedger.h / BootGate.cpp for the mechanism. In short: the box
+// keeps a CRC-protected record in RTC_NOINIT memory (kept across every
+// reset except power loss) of how far the current boot has got. The next
+// boot reads it and learns whether the previous one died, WHERE, and
+// after how long - the evidence field report 6 could not capture because
+// no serial monitor was attached. Two crash-ends in a row = SAFE MODE:
+// PSRAM stays out of the heap (BootGate.cpp) and the spool runs
+// flash-direct, the configuration 2.4.17 proved on this box. A power
+// cycle empties the record; a reboot asked for never counts as a crash.
+//
+// Why the 2.5.2 watchtower never fired: it counted boots in RTC_DATA_ATTR
+// variables, which the start-up code restores from flash at EVERY boot -
+// the counter was 1 again each time. And both crashes it was meant to
+// survive were bugs of ours, not faults of the board:
+//   2.5.1 - the /log handler copied the ring into an 8193-byte array on
+//           the Arduino loop task's stack. That stack is 8192 bytes
+//           (CONFIG_ARDUINO_LOOP_STACK_SIZE) and the panel polls /log
+//           every 2 s: the first poll after WiFi came up crashed the box,
+//           and the open browser tab repeated the request after every
+//           reboot (the boot loop with the LED reaching CONNECTED each
+//           time).
+//   2.5.2 - psramVerify() read PSRAM at SOC_EXTRAM_DATA_LOW (0x3D000000).
+//           The core registers an 8 MiB PSRAM at 0x3E000000 - size, i.e.
+//           0x3D800000 (disassembly of esp_spiram_add_to_heapalloc in the
+//           shipped 2.5.2 image), so the probe read where nothing is
+//           mapped: cache error, a panic handler that can only spin, and
+//           the task-watchdog reset. PSRAM is now tested only through
+//           memory the heap really handed out (PrintQueue::selfTestRamSpool).
+bool ramSpoolDisabled = false;   // safe mode or a failed stage test: no RAM stages
+bool psramVerified = false;      // the stages held the pattern test (header)
+uint32_t psramTestMs = 0;        // how long that test took
+const char* resetReasonText() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:  return "включение питания";
+    case ESP_RST_SW:       return "программный перезапуск (ESP.restart)";
+    case ESP_RST_PANIC:    return "перезагрузка после сбоя (panic)";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT: return "таймер контроля зависания (WDT)";
+    case ESP_RST_WDT:      return "внешний WDT/пиновый";
+    case ESP_RST_BROWNOUT: return "провал питания (brownout)";
+    case ESP_RST_DEEPSLEEP:return "выход из сна";
+    case ESP_RST_SDIO:     return "SDIO-сброс";
+    default:                return "неясная причина";
+  }
+}
+// The boot report: what the ledger knows about the previous boot. Goes
+// out FIRST in setup(), before anything that could crash again.
+void bootReport() {
+  const BootLedger::Verdict& v = bootLedger().verdict();
+  if (!v.recorded) {
+    logf("[boot] записи о предыдущей загрузке нет (%s), загрузка #1\n",
+         resetReasonText());
+    return;
+  }
+  if (v.prevCrashed) {
+    logf("[boot] ПРЕДЫДУЩАЯ ЗАГРУЗКА ОБОРВАЛАСЬ: стадия \"%s\", %lu мс\n",
+         bootStageText(v.prevStage), (unsigned long)v.prevUptimeMs);
+    logf("[boot] причина сброса: %s, аварий подряд: %u%s\n",
+         resetReasonText(), (unsigned)v.crashes,
+         v.safeMode ? " - ЗАЩИТА: ОЗУ-спул отключён, приём идёт во флэш (режим 2.4.17)" : "");
+  } else {
+    logf("[boot] загрузка #%u (%s), предыдущая завершилась штатно на стадии \"%s\"\n",
+         (unsigned)v.boots, resetReasonText(), bootStageText(v.prevStage));
+  }
+}
+
+// PSRAM is no longer probed raw (see the 2.5.3 note above); the stages
+// the heap hands out are pattern-tested in setup() through
+// PrintQueue::selfTestRamSpool() instead.
+
 // ---------------- tech header (2.5.1, user request) ----------------
 // The user's ask: "ещё ты хотел добавить в Лог версию прошивки. Думаю в
 // начале лога нужна вся техническая информация" - every /log fetch should
@@ -122,12 +199,37 @@ void logTechHeader() {
     techHeader += "ОЗУ " + String((queue.ramSpoolBytes() + 1023) / 1024) + " КБ x "
                 + String(queue.ramSpoolSlots()) + " слота, приём без записи на флэш";
   else
-    techHeader += "флэш напрямую (PSRAM не найден)";
+    techHeader += ramSpoolDisabled ?
+                String("флэш напрямую (защита после двух аварий подряд)") :
+                String("флэш напрямую (PSRAM не найден)");
   techHeader += String("\n");
   techHeader += "ОЗУ кучи: " + String(ESP.getHeapSize() / 1024) + " КБ, свободно "
                 + String(ESP.getFreeHeap() / 1024) + " КБ";
   techHeader += ", спул-флэш " + String(fsTotal / 1024) + " КБ из "
                 + String((size_t)LittleFS.totalBytes() / 1024) + " КБ\n";
+  // 2.5.2 flight-recorder lines: why did the PREVIOUS boot end, and what
+  // does this boot think of its PSRAM. A boot loop reads here as
+  // "перезагрузка после сбоя" + "ЦИКЛ ПЕРЕЗАГРУЗОК" - the evidence the
+  // field report could not capture (no serial monitor attached).
+  const BootLedger::Verdict& v = bootLedger().verdict();
+  techHeader += String("самописец: загрузка #") + String((unsigned)v.boots)
+                + ", аварий подряд " + String((unsigned)v.crashes) + "\n";
+  techHeader += String("предыдущая загрузка: ");
+  if (v.recorded && v.prevCrashed)
+    techHeader += String("ОБОРВАЛАСЬ на стадии \"") + bootStageText(v.prevStage)
+                + String("\", проработала ") + String((unsigned)v.prevUptimeMs) + " мс";
+  else if (v.recorded)
+    techHeader += String("завершилась штатно на стадии \"")
+                + bootStageText(v.prevStage) + "\"";
+  else
+    techHeader += "нет записи";
+  techHeader += "\n";
+  if (psramFound())
+    techHeader += String("PSRAM: ") + (v.safeMode ?
+                String("обнаружен, отключён защитой (две аварии подряд)") :
+                psramVerified ?
+                String("проверка пройдена за ") + String((unsigned)psramTestMs) + " мс" :
+                String("проверка ПРОВАЛЕНА (") + String(queue.ramTestFail()) + ")") + "\n";
   // into the ring + serial, so even a raw serial session sees it
   int last = 0;
   while (last < (int)techHeader.length()) {
@@ -747,17 +849,29 @@ void handleHttp(WiFiClient c) {
     // "в начале лога нужна вся техническая информация") - ring eviction
     // can never hide the version/PSRAM/spool-mode again, because the
     // header is re-attached here, not just logged once at boot.
-    char tmp[8193];
-    size_t n = logRing.copyOut(tmp, sizeof(tmp) - 1);
-    tmp[n] = 0;
-    // head bytes of an evicted line would begin mid-line: drop up to the
-    // first \n so the text always starts at a line boundary
-    char* start = tmp;
-    if (n && n == sizeof(tmp) - 1 && (start = strchr(tmp, '\n')) != nullptr) start++;
-    else start = tmp;
-    String out = techHeader;
-    out += start;
-    httpSend(c, "text/plain; charset=utf-8", out);
+    // 2.5.3: STREAMED in chunks, never assembled in one buffer - the
+    // 2.5.1 handler held an 8193-byte array on the loop task's stack and
+    // that stack is 8192 bytes (CONFIG_ARDUINO_LOOP_STACK_SIZE); the
+    // panel polls /log every 2 s, so the first poll after WiFi came up
+    // overflowed it. The panel's "Сохранить журнал" button saves exactly
+    // this response into a file, so the saved log starts with the device
+    // data too.
+    static const char sep[] = "=== журнал ===\n";
+    const size_t from = logRing.lineStart();     // first COMPLETE line
+    const size_t total = logRing.usedBytes();
+    c.printf("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
+             "Connection: close\r\nContent-Length: %u\r\n\r\n",
+             (unsigned)(techHeader.length() + strlen(sep) + (total - from)));
+    c.print(techHeader);
+    c.print(sep);
+    char chunk[256];
+    for (size_t pos = from; pos < total; ) {
+      size_t n = logRing.copyChunk(chunk, pos, sizeof(chunk));
+      if (n == 0) break;                        // defensive: nothing more
+      c.write((const uint8_t*)chunk, n);
+      pos += n;
+    }
+    c.stop();
   } else if (method == "POST" && path == "/reboot") {
     // 2.4.9 (user request): a "Перезагрузить ESP" button on the panel.
     // Refused while printing or with jobs queued (mirrors the /update gate):
@@ -774,6 +888,7 @@ void handleHttp(WiFiClient c) {
                           " (задания при перезагрузке удаляются)."));
     } else {
       logln("[web] reboot requested from the panel");
+      bootLedger().mark(BOOT_STAGE_USER_REBOOT, millis());   // not a crash
       httpSend(c, "text/plain; charset=utf-8",
                "OK. Перезагрузка...");
       delay(1000);                    // let the response reach the browser
@@ -928,6 +1043,7 @@ void handleHttp(WiFiClient c) {
           }
         }
         if (fail.length() == 0 && got == contentLen && Update.end(true)) {
+          bootLedger().mark(BOOT_STAGE_USER_REBOOT, millis());   // not a crash
           logf("[ota] %ld bytes written into the idle slot, rebooting\n", (long)contentLen);
           httpSend(c, "text/plain; charset=utf-8", "OK. Прошивка записана, перезагрузка...");
           delay(1000);                      // let the response reach the browser
@@ -1435,6 +1551,17 @@ void handleIpp(WiFiClient c) {
 void setup() {
   Serial.begin(115200);
   delay(100);
+  // 2.5.3 flight recorder FIRST: judge the previous boot, and only then
+  // let PSRAM join the heap (never in safe mode). Done here, not in the
+  // IDF hook that intercepted the original call: at that point the IDF
+  // has not read the reset reason yet, and a verdict made on an unknown
+  // reason would count EVERY boot as a crash. From here on the record is
+  // live: if this boot crashes anywhere below, the next one knows how far
+  // we got.
+  bootGateStart();
+  bootReport();
+  ramSpoolDisabled = bootLedger().verdict().safeMode;
+  bootLedger().mark(BOOT_STAGE_SETUP, millis());
   // WIFI_CONNECTING before display.begin(): begin() calls render() itself,
   // so "ESP Print Server / Подкл. к ХХХ" is on screen the moment the OLED is
   // initialised - not only after the (blocking) net.begin().
@@ -1442,6 +1569,10 @@ void setup() {
   display.begin();
   led.begin();                            // status LED mirrors the OLED from now on
   pinMode(PIN_BTN, INPUT_PULLUP);         // BOOT button: hold = configuration AP
+  // 2.5.2: a boot loop or a bad PSRAM verify is a display-level event too -
+  // the user watches the box from across the room, not the serial port.
+  if (ramSpoolDisabled)
+    display.setError("защита: 2 аварии - без ОЗУ-спула");
 
   // 2.4.14: explicit "storage" label. begin(true) with no label looks for a
   // "spiffs"-labeled partition, the partition table here names the data
@@ -1466,10 +1597,29 @@ void setup() {
   logf("[q] spool: %u КБ из %u КБ флэша\n",
        (unsigned)(LittleFS.usedBytes() / 1024), (unsigned)(fsTotal / 1024));
   lpt.begin();
+  // 2.5.3: the gate goes BEFORE the stages exist (the 2.5.2 call site ran
+  // after begin() had already allocated them), then the stages that WERE
+  // taken get pattern-tested: two stages aliasing one buffer, stuck bits
+  // or a missing range fail HERE with slot/offset/want/got in the log,
+  // not as a mystery crash later in WiFi code.
+  queue.setRamSpoolAllowed(!ramSpoolDisabled);
   queue.begin();   // reboot policy: wipes any queued jobs (see PrintQueue)
   // 2.5.1: the tech header FIRST (user request: "в начале лога нужна вся
   // техническая информация"), right after the queue is up so the PSRAM
   // state is already known - version, chip, PSRAM, heap, spool mode.
+  if (queue.ramSpoolActive()) {
+    uint32_t t0 = millis();
+    psramVerified = queue.selfTestRamSpool();
+    psramTestMs = millis() - t0;
+    if (psramVerified)
+      logf("[psram] проверка пройдена: %u КБ за %lu мс\n",
+           (unsigned)(queue.ramSpoolBytes() / 1024), (unsigned long)psramTestMs);
+    else {
+      ramSpoolDisabled = true;                // drop the spool: flash-direct now
+      logf("[psram] этапы не удержали шаблон (%s) - ОЗУ-спул отключён, приём во флэш\n",
+           queue.ramTestFail());
+    }
+  }
   logTechHeader();
   // 2.5.0 banner kept as its own [q] line (the header names the mode too,
   // but the [q] prefix groups it with the other queue lines; the slot
@@ -1478,14 +1628,16 @@ void setup() {
     logf("[q] ОЗУ-спул: %u КБ x %d слота (приём без записи на флэш)\n",
          (unsigned)(queue.ramSpoolBytes() / 1024), queue.ramSpoolSlots());
   else
-    logln("[q] ОЗУ-спул: НЕТ (PSRAM не найден) - приём прямо во флэш");
+    logln("[q] ОЗУ-спул: НЕТ (PSRAM не найден или отключён) - приём прямо во флэш");
   if (queue.purgedAtBoot() > 0)
     logf("[q] reboot policy: purged %d queued job(s) from flash\n",
                   queue.purgedAtBoot());
+  bootLedger().mark(BOOT_STAGE_WIFI, millis());
   net.begin();                           // non-blocking join with stored credentials
   net.waitConnected(panelPump);
   display.setState(net.isAp() ? UiState::AP_MODE : UiState::CONNECTED);
 
+  bootLedger().mark(BOOT_STAGE_SERVERS, millis());
   rawServer.begin();
   httpServer.begin();
   ippServer.begin();
@@ -1553,11 +1705,20 @@ void setup() {
   // with no printer on the port the display must say "принтер не подключен"
   // right away - the callback only fires on a status CHANGE
   logln("boot ok: " + net.info());
+  bootLedger().mark(BOOT_STAGE_LOOP, millis());   // setup() survived in full
 }
 
 void loop() {
   bool wasAp = net.isAp();
   net.tick();
+  // 2.5.3 flight recorder heartbeat: keeps the uptime current so a crash
+  // in the main loop is dated, and clears the crash count once this boot
+  // has survived BOOT_LEDGER_STABLE_MS (see BootLedger.h).
+  static uint32_t ledgerBeatAt = 0;
+  if (millis() - ledgerBeatAt >= 1000) {
+    ledgerBeatAt = millis();
+    bootLedger().heartbeat(ledgerBeatAt);
+  }
   lpt.poll();
   // queued-jobs digit (2.4.5): feed the spool depth to the OLED every
   // loop pass - "готов" with a digit in the corner now honestly says

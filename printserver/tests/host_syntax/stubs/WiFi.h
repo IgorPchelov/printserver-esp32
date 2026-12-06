@@ -14,6 +14,7 @@ public:
   operator bool() const { return false; }
   bool connected() { return false; }
   int available() { return 0; }
+  size_t write(const uint8_t*, size_t) { return 0; }   // 2.5.3 /log streaming
   int read() { return -1; }
   size_t read(uint8_t*, size_t) { return 0; }
   String readStringUntil(char) { return String(); }

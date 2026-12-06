@@ -60,6 +60,7 @@ public:
       if (need > used) need = used;
       head = (head + need) % (size_t)N;
       used -= need;
+      evicted_ = true;                            // 2.5.3: a line got cut
     }
     for (size_t i = 0; i < len; i++) {
       buf[(head + used) % (size_t)N] = s[i];
@@ -81,15 +82,37 @@ public:
     return n;
   }
 
+  // 2.5.3 streaming surface for the /log handler: the response is never
+  // assembled in one buffer (the 2.5.1 handler held an 8193-byte array on
+  // the 8192-byte loop-task stack - the boot-loop root of 2.5.1).
+  // Logical offset of the first COMPLETE line: once a line has been evicted
+  // the text must start after the next '\n', so no reader begins mid-line.
+  size_t lineStart() const {
+    if (!evicted_) return 0;
+    for (size_t i = 0; i < used; i++)
+      if (buf[(head + i) % (size_t)N] == '\n') return i + 1;
+    return used;               // no terminator found: nothing readable
+  }
+  // Copy up to cap bytes starting at logical offset 'from' (from must be
+  // at a line boundary - lineStart() guarantees that). Returns the byte
+  // count copied; 0 = nothing left.
+  size_t copyChunk(char* dst, size_t from, size_t cap) const {
+    if (from >= used) return 0;
+    size_t n = used - from < cap ? used - from : cap;
+    for (size_t i = 0; i < n; i++) dst[i] = buf[(head + from + i) % (size_t)N];
+    return n;
+  }
+
   size_t usedBytes() const { return used; }
   bool empty() const { return used == 0; }
-  void clear() { head = 0; used = 0; lines = 0; }
+  void clear() { head = 0; used = 0; lines = 0; evicted_ = false; }
 
 private:
   char    buf[N] = {0};
   size_t  head = 0;   // index of the OLDEST byte
   size_t  used = 0;
   unsigned lines = 0; // total lines ever appended (monotonic)
+  bool    evicted_ = false;   // 2.5.3: at least one line was cut at the head
 };
 
 // The one instance the firmware logs into. 2.5.1: 8 KB (~80 lines) - the

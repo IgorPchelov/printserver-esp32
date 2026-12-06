@@ -120,6 +120,13 @@ public:
   // most every 3 s and /q holds at most a handful of files.)
   size_t payloadBytes() const;
   int pendingCount() const { return pending; }
+  // 2.5.2 boot-watchtower gate: setRamSpoolAllowed(false) makes begin()
+  // skip the PSRAM ladder even when psramFound() is true - the boot-loop
+  // / verify-failed downgrade forces the proven flash-direct path.
+  // Default true; the .ino calls it BEFORE queue.begin() when the
+  // flight recorder flagged this boot (see printserver.ino bootWatch()).
+  void setRamSpoolAllowed(bool ok) { ramSpoolAllowed_ = ok; }
+  bool ramSpoolAllowed() const { return ramSpoolAllowed_; }
   // How many queued jobs (both flavours) the last begin() removed from /q
   // (user-requested reboot policy). Diagnostic: 0 is not worth a log line.
   int purgedAtBoot() const { return purgedBoot; }
@@ -145,6 +152,18 @@ public:
     stageBuf_[slot] = buf;
     stageCap_ = buf ? cap : 0;
   }
+  // 2.5.3 PSRAM self-test through the heap the core really handed out (the
+  // 2.5.2 raw probe read unmapped space and killed the box - see the 2.5.3
+  // note in printserver.ino). Writes an address-dependent pattern into
+  // EVERY word of every stage, then reads it all back: two stages aliasing
+  // one buffer, stuck bits or a missing range fail here. A stage currently
+  // holding a job is left alone (a pass is reported - and the test never
+  // runs while a job lives in a stage anyway). On failure every stage is
+  // freed and dropped; the spool degrades to flash-direct for this boot,
+  // with the failing slot/offset/want/got in ramTestFail() for the log.
+  bool selfTestRamSpool();
+  bool ramSpoolHealthy() const { return ramHealthy_; }
+  const char* ramTestFail() const { return ramTestFail_; }
 private:
   File writers[MAX_CONCURRENT_JOBS];
   uint32_t writerIds[MAX_CONCURRENT_JOBS] = {0};
@@ -162,6 +181,9 @@ private:
   uint32_t nextId = 1;
   int pending = 0;
   int purgedBoot = 0;        // jobs begin() removed this boot (see purgedAtBoot())
+  // 2.5.2: the .ino's boot-watchtower verdict - false = degrade to the
+  // flash-direct spool this boot (boot loop or failed PSRAM verify).
+  bool ramSpoolAllowed_ = true;
   // 2.4.17 free-space ACCOUNTING cache (see write()): freeBytes() is a
   // full littlefs metadata walk - far too slow to run per received chunk.
   // The cache refreshes at most once a second; write() decrements it by
@@ -179,6 +201,8 @@ private:
   uint8_t* stageBuf_[MAX_CONCURRENT_JOBS] = {nullptr, nullptr, nullptr, nullptr};
   size_t   stageLen_[MAX_CONCURRENT_JOBS] = {0, 0, 0, 0};
   size_t   stageCap_ = 0;                   // per-slot stage bytes; 0 = PSRAM off
+  bool     ramHealthy_ = true;              // 2.5.3: stages held the pattern
+  char     ramTestFail_[56] = {0};          // 2.5.3: slot/off/want/got evidence
   // rolling job-state registry (jobStateOf/markJobState), oldest replaced
   uint32_t histIds[JOB_HISTORY] = {0};
   uint8_t  histStates[JOB_HISTORY] = {0};

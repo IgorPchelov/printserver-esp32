@@ -635,6 +635,64 @@ int main() {
       CHECK(q.hasData() && drain(q) == "FLASHDIRECT",
             "no-stage: flash-direct round-trip intact");
     }
+
+    // ---------- group 13b: PSRAM stage SELF-TEST (2.5.3) ----------
+    // The 2.5.2 raw PSRAM probe read unmapped space and killed the box;
+    // the test now goes through the stages the heap really handed out.
+    // Two sweeps on purpose: fill ALL stages, then read ALL - only that
+    // catches two slots aliasing one buffer (both pass a spot check).
+
+    // -- (a) a healthy stage passes and keeps the spool --
+    lfsGlueFormat();
+    {
+      PrintQueue q;
+      q.begin();
+      uint8_t* stage = (uint8_t*)malloc(4096);
+      memset(stage, 0, 4096);
+      q.testInstallStage(0, stage, 4096);
+      CHECK(q.selfTestRamSpool(), "ram-test: a healthy stage passes");
+      CHECK(q.ramSpoolHealthy() && q.ramSpoolActive(),
+            "ram-test: a pass keeps the RAM spool");
+      spool(q, 0, "AFTERTEST", false);
+      CHECK(drain(q) == "AFTERTEST",
+            "ram-test: the stage still spools after the test");
+      free(stage);
+    }
+
+    // -- (b) two slots sharing ONE buffer: the test must fail it --
+    lfsGlueFormat();
+    {
+      PrintQueue q;
+      q.begin();
+      uint8_t* shared = (uint8_t*)malloc(4096);
+      q.testInstallStage(0, shared, 4096);
+      q.testInstallStage(1, shared, 4096);
+      CHECK(!q.selfTestRamSpool(),
+            "ram-test: aliased stages FAIL the pattern test");
+      CHECK(!q.ramSpoolActive() && !q.ramSpoolAllowed(),
+            "ram-test: a failure drops every stage");
+      CHECK(q.ramTestFail()[0] != 0,
+            "ram-test: the failure leaves evidence (slot/offset/want/got)");
+      // and the queue still prints, flash-direct
+      spool(q, 0, "STILLPRINTS", false);
+      CHECK(drain(q) == "STILLPRINTS",
+            "ram-test: flash-direct spool works after a failed test");
+    }
+
+    // -- (c) a stage holding a LIVE job is left alone --
+    lfsGlueFormat();
+    {
+      PrintQueue q;
+      q.begin();
+      uint8_t* stage = (uint8_t*)malloc(4096);
+      q.testInstallStage(0, stage, 4096);
+      spool(q, 0, "LIVEJOB", false);        // receiving into the stage now
+      CHECK(q.selfTestRamSpool(),
+            "ram-test: a stage holding a job is left alone (passes)");
+      CHECK(drain(q) == "LIVEJOB",
+            "ram-test: the job in the stage is intact");
+      free(stage);
+    }
   }
 
   printf(failures ? "\n%d FAILURES\n" : "\nALL QUEUE TESTS PASSED\n", failures);
