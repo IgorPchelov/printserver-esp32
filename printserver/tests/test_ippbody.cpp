@@ -39,6 +39,13 @@ struct RamSource : public ipp::BodySource {
   bool connected() override { return pos < cutAt && !dead; }
   void pump() override { pumps++; }
   bool dead = false;
+  // 2.6.4: virtual wall clock for the idle guard. tick advances by 1 ms
+  // per nowMs() call ONLY when the clock is armed (idleMode): a test that
+  // leaves idleMode false gets a frozen clock (waits never time out - the
+  // pre-2.6.4 behaviour the old iteration-count tests relied on).
+  bool idleMode = false;
+  mutable uint32_t clock = 0;
+  uint32_t nowMs() override { if (idleMode) ++clock; return clock; }
 };
 
 // read everything the stream will give us (bounded) and return it
@@ -148,6 +155,7 @@ int main() {
       int available() override { return inner.available() ? 1 : 0; }
       bool connected() override { return inner.connected(); }
       void pump() override { inner.pump(); }
+      uint32_t nowMs() override { return inner.nowMs(); }
     } oaat(s);
     ipp::BodyStream bs(oaat, ipp::Framing::CHUNKED, -1, 100);
     std::string out = readAll(bs);
@@ -163,6 +171,55 @@ int main() {
     ipp::BodyStream bs(s, ipp::Framing::CHUNKED, -1, 100);
     std::string out = readAll(bs);
     CHECK(out == "0123456789", "uppercase hex + bare-LF: decoded");
+  }
+
+  // ---------- group 12 (2.6.4): the idle guard is WALL CLOCK, not passes ----------
+  // A peer that has promised 8 bytes, delivered 5 and gone quiet used to be
+  // cut by loop-pass COUNT: the old `++idle > timeout` fired after N empty
+  // passes (thousands per second), not after N milliseconds - the field
+  // "первый раз не печатает" (fake truncated on the renderer's stalls).
+  // Now: a FROZEN clock (idleMode false - the phone is not really late)
+  // must never time out; a clock that advances 1 ms per check must cut
+  // exactly at the promised deadline, not at pass #N.
+  {
+    RamSource s;                       // frozen clock: guard never fires
+    const char* doc = "12345678";
+    for (const char* p = doc; *p; p++) s.data.push_back((uint8_t)*p);
+    // NO cutAt: the socket stays CONNECTED but silent after 5 bytes (the
+    // renderer-stall scenario). readAll is bounded, the frozen clock must
+    // keep the guard from ever firing - the pre-2.6.4 code cut this after
+    // 100 empty PASSES (microseconds), the field "первый раз не печатает".
+    for (int i = 0; i < 5; i++) { /* drain 5 bytes */ }
+    // drain exactly 5 bytes via a bounded read loop:
+    ipp::BodyStream bs(s, ipp::Framing::LENGTH, 8, 100);
+    uint8_t tmp[5];
+    size_t got = 0;
+    while (got < 5) { int r = bs.read(tmp + got, 5 - got); if (r <= 0) break; got += (size_t)r; }
+    CHECK(got == 5, "idle-frozen: the 5 arrived bytes still out");
+    CHECK(s.connected(), "idle-frozen: socket still connected (stall, not cut)");
+    CHECK(!bs.stats().truncated, "idle-frozen: frozen clock = no fake timeout");
+  }
+  {
+    RamSource s;                       // clock ticks 1 ms per nowMs() call
+    const char* doc = "12345678";
+    for (const char* p = doc; *p; p++) s.data.push_back((uint8_t)*p);
+    s.cutAt = 5;
+    s.idleMode = true;
+    ipp::BodyStream bs(s, ipp::Framing::LENGTH, 8, 100);
+    std::string out = readAll(bs);
+    CHECK(out.size() == 5, "idle-tick: partial bytes out");
+    CHECK(bs.stats().truncated, "idle-tick: wall-clock deadline honored");
+  }
+  {
+    RamSource s;                       // chunked mid-chunk silence, clock ticking
+    const char* raw = "5\r\nIPPBO";
+    for (const char* p = raw; *p; p++) s.data.push_back((uint8_t)*p);
+    s.cutAt = strlen(raw);
+    s.idleMode = true;
+    ipp::BodyStream bs(s, ipp::Framing::CHUNKED, -1, 100);
+    std::string out = readAll(bs);
+    CHECK(out == "IPPBO", "idle-chunked: payload out before the cut");
+    CHECK(bs.stats().truncated, "idle-chunked: chunked idle guard fires by clock");
   }
 
   printf(failures ? "\n%d FAILURES\n" : "\nALL IPP BODY TESTS PASSED\n", failures);

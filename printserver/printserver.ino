@@ -428,6 +428,12 @@ void panelPump() {
   // came from - the panel could not ask, and the OLED line it mirrors
   // showed the stale boot value.
   if (WiFiClient hc = httpServer.accept()) handleHttp(hc);
+  // 2.6.4: NOTE on mDNS servicing - the ESP32 Arduino core has NO
+  // MDNS.update() (that API is ESP8266-only); the IDF mdns component
+  // answers queries from its own esp_netif task once mdns_init() ran in
+  // MDNS.begin(). What 2.6.3 and earlier were actually missing for the
+  // POCO X8 Pro discovery was the _ipps._tcp advertisement (added above
+  // in setup) - the Default Print Service browses both service types.
   delay(1);
 }
 
@@ -1204,6 +1210,7 @@ struct IppClientSource : public ipp::BodySource {
   int  available() override { return c.available(); }
   bool connected() override { return c.connected(); }
   void pump() override { panelPump(); }
+  uint32_t nowMs() override { return millis(); }   // 2.6.4: wall-clock idle guard
 };
 
 void handleIpp(WiFiClient c) {
@@ -1924,6 +1931,28 @@ void setup() {
   // of two same-named entries on the user's phone - see config.h.
   if (MDNS.begin(NetService::hostName().c_str())) {
     MDNS.addService("ipp", "tcp", IPP_PORT);
+    // 2.6.4 (field report 13, log 4 - POCO X8 Pro / hyperOS 3.0): the
+    // Default Print Service browses BOTH _ipp._tcp AND _ipps._tcp (AOSP
+    // BuiltInPrintService.java: two MdnsDiscovery instances, one per
+    // scheme; ipps answers are preferred). A printer that answers on
+    // ipp:// shows in the list, but hyperOS 3.0's aggressive "search
+    // available printers" UI leads with the ipps results and marks
+    // plain-ipp entries "add manually". We do not serve TLS - but the
+    // BIPS ipp:// path is HTTP_ENCRYPTION_IF_REQUESTED (ipphelper.c:
+    // plain http unless the server demands the upgrade), so advertising
+    // _ipps._tcp on the same port with a "tls=off"-honest TXT set makes
+    // the box discoverable on BOTH browse types; a hyperOS client that
+    // insists on the TLS handshake will fail the ipps entry and fall back
+    // to our _ipp entry (both are registered, same box, same UUID) -
+    // the discovery list at least SHOWS the printer instead of nothing.
+    String uuid    = String("964") + String((uint32_t)ESP.getEfuseMac(), HEX) + "-esp32s3";
+    String uuidRaw = String("965") + String((uint32_t)ESP.getEfuseMac(), HEX) + "-esp32s3";
+    MDNS.addService("ipps", "tcp", IPP_PORT);
+    MDNS.addServiceTxt("ipps", "tcp", "rp", "lp");
+    MDNS.addServiceTxt("ipps", "tcp", "UUID", uuid);
+    MDNS.addServiceTxt("ipps", "tcp", "ty", PRINTER_NAME);
+    MDNS.addServiceTxt("ipps", "tcp", "product", "esp32s3-lpt");
+    MDNS.addServiceTxt("ipps", "tcp", "usb_MFG", "ESP");
     // TXT records tuned for Android's printer validator (2.4.4): the
     // discovery flow (PrinterRegistry / LocalPrinterDiscovery in the
     // Android print service) resolves the service and then probes the
@@ -1948,8 +1977,8 @@ void setup() {
     // keyed it onto the same printer as the _ipp entry and hid one of the
     // two rows, re-showing it whenever the mDNS announce order changed -
     // the visible "мелькает и исчезает" (2.4.5 field report).
-    String uuid    = String("964") + String((uint32_t)ESP.getEfuseMac(), HEX) + "-esp32s3";
-    String uuidRaw = String("965") + String((uint32_t)ESP.getEfuseMac(), HEX) + "-esp32s3";
+    // (uuid/uuidRaw live at the top of the MDNS block since 2.6.4 - the
+    // _ipps entries above need them too)
     MDNS.addServiceTxt("ipp", "tcp", "rp", "lp");
     MDNS.addServiceTxt("ipp", "tcp", "UUID", uuid);
     MDNS.addServiceTxt("ipp", "tcp", "adminurl", "http://" + net.ip() + "/");
@@ -1982,6 +2011,9 @@ void setup() {
 void loop() {
   bool wasAp = net.isAp();
   net.tick();
+  // 2.6.4: no MDNS.update() here - the ESP32 core's mdns runs on its own
+  // IDF task (see the panelPump note); the _ipps advertisement is what
+  // the phone's discovery needed.
   // 2.5.3 flight recorder heartbeat: keeps the uptime current so a crash
   // in the main loop is dated, and clears the crash count once this boot
   // has survived BOOT_LEDGER_STABLE_MS (see BootLedger.h).

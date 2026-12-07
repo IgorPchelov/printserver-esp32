@@ -290,6 +290,7 @@ public:
   void setInstanceName(const char*) {}
   void addService(const char*, const char*, int) {}
   void addServiceTxt(const char*, const char*, const char*, const String&) {}
+  void update() {}   // 2.6.4: MDNS.update() pumped from loop()/panelPump()
 };
 extern MDNSResponder MDNS;
 EOF

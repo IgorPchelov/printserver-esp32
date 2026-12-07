@@ -42,6 +42,9 @@ struct Stats {
 //   available()  -> bytes readable RIGHT NOW without blocking
 //   connected()  -> false once the peer is gone for good
 // pump() is invoked while waiting for data (panel keep-alive on the box).
+// 2.6.4: nowMs() supplies the WALL CLOCK for the idle guard - the box maps
+// it to millis(), a test maps it to a virtual clock (the old guard
+// counted loop passes, which run thousands per second - see IppBody.cpp).
 class BodySource {
 public:
   virtual ~BodySource() {}
@@ -49,6 +52,7 @@ public:
   virtual int   available() = 0;
   virtual bool  connected() = 0;
   virtual void  pump() = 0;
+  virtual uint32_t nowMs() = 0;
 };
 
 // The byte-stream view over both framings. Usage:

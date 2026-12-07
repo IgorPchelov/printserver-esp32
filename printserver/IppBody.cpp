@@ -60,7 +60,20 @@ int BodyStream::read(uint8_t* buf, size_t n) {
   if (n == 0) return 0;
   size_t out = 0;
   // overall inactivity guard: no payload byte for idleTimeoutMs_ = dead peer
-  uint32_t idle = 0;
+  // 2.6.4 (field report 13, logs 1-3): the guard used to count LOOP PASSES,
+  // not milliseconds - `++idle > idleTimeoutMs_` with idle counted per empty
+  // read() call. One empty pass costs well under a millisecond when the
+  // pump is cheap, so "30000" was reached in seconds, not in 30 s: the
+  // phone's FIRST Print-Job (the raster is still being rendered on the
+  // fly, the body arrives in bursts with multi-second stalls) was cut
+  // mid-flight as "truncated" -> DENIED -> "Ошибка задания" on the phone.
+  // The SECOND attempt always succeeded because the renderer cached the
+  // raster by then and the body flowed without stalls - the exact
+  // "первый раз не печатает, со второго - да" pattern of logs 1-3. The
+  // guard is now wall-clock: nowMs() latches at the last
+  // productive byte, the deadline check compares real elapsed time.
+  uint32_t idleStart = 0;
+  bool idleStarted = false;
   while (out < n) {
     if (f_ == Framing::LENGTH) {
       if (remaining_ == 0) return (int)out;     // body complete
@@ -71,12 +84,15 @@ int BodyStream::read(uint8_t* buf, size_t n) {
         out += (size_t)r;
         remaining_ -= r;
         st_.bodyBytes += (size_t)r;
-        idle = 0;
+        idleStarted = false;                    // productive pass: reset the clock
         continue;
       }
       if (!src_.connected()) { err_ = true; st_.truncated = true; return out ? (int)out : -1; }
       src_.pump();
-      if (++idle > idleTimeoutMs_) { err_ = true; st_.truncated = true; return out ? (int)out : -1; }
+      if (!idleStarted) { idleStart = src_.nowMs(); idleStarted = true; }
+      else if (src_.nowMs() - idleStart > idleTimeoutMs_) {
+        err_ = true; st_.truncated = true; return out ? (int)out : -1;
+      }
       continue;
     }
     // CHUNKED
@@ -96,7 +112,7 @@ int BodyStream::read(uint8_t* buf, size_t n) {
       out += (size_t)r;
       chunkLeft_ -= (size_t)r;
       st_.bodyBytes += (size_t)r;
-      idle = 0;
+      idleStarted = false;                       // 2.6.4: wall-clock idle guard (see above)
       if (chunkLeft_ == 0) {
         // consume the trailing CRLF after the chunk body; tolerate only
         // CRLF / LF - anything else means a desynchronised stream
@@ -116,7 +132,12 @@ int BodyStream::read(uint8_t* buf, size_t n) {
     }
     if (!src_.connected()) { err_ = true; st_.truncated = true; return out ? (int)out : -1; }
     src_.pump();
-    if (++idle > idleTimeoutMs_) { err_ = true; st_.truncated = true; return out ? (int)out : -1; }
+    // 2.6.4: wall-clock idle guard (was ++idle per pass - see the LENGTH
+    // branch comment; the same fake-timeout killed chunked bodies mid-burst)
+    if (!idleStarted) { idleStart = src_.nowMs(); idleStarted = true; }
+    else if (src_.nowMs() - idleStart > idleTimeoutMs_) {
+      err_ = true; st_.truncated = true; return out ? (int)out : -1;
+    }
   }
   return (int)out;
 }
