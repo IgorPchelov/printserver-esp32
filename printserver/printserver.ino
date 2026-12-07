@@ -1279,7 +1279,13 @@ void handleIpp(WiFiClient c) {
   // sees a chunk boundary as an IPP byte (2.4.0; the old code parsed the
   // raw socket and mis-parsed chunked requests).
   ipp::Framing framing = chunked ? ipp::Framing::CHUNKED : ipp::Framing::LENGTH;
-  ipp::BodyStream bs(src, framing, contentLength, 10000);
+  // 2.6.3: idle timeout 10 s -> 30 s (field report 12, log (1)). The phone
+  // mid-body can pause longer than 10 s (radio power save, its own spooler
+  // state machine re-rendering, Mopria re-auth of the socket) - the cut
+  // was reading as OUR dead peer and killing the transfer as "truncated".
+  // A stalled client is still bounded (30 s), a dead one is caught by
+  // connected() immediately.
+  ipp::BodyStream bs(src, framing, contentLength, 30000);
   size_t hdrGot = 0;
   uint8_t hdr[8];
   while (hdrGot < 8) {
@@ -1540,7 +1546,20 @@ void handleIpp(WiFiClient c) {
       if (opId == 0x0005) {
         attrInt(0x23, "job-state", 3);             // pending: document not yet sent
       } else {
-        attrInt(0x23, "job-state", 3);             // enum: 3 = pending
+        // 2.6.3 (field report 12, user request): Print-Job answers with
+        // the job ALREADY completed (9). The phone's spooler window
+        // closes the moment its monitor hears "completed" - what the
+        // box does with the job afterwards (queue -> LPT print) is the
+        // box's own business. The user said it plainly: "нам дальше всё
+        // равно, главное чтобы Android отправил задание - пусть думает,
+        // что всё ОК". An honest pending(3) made wprint hold the
+        // notification open until its terminal poll - which it issued
+        // exactly ONCE (log (2)) and then waited forever on a state we
+        // never progressed in time. Completed-at-acknowledge is also
+        // what a dumb network print box does: the job was accepted and
+        // handed to the device; the device is a black box from the
+        // client's point of view.
+        attrInt(0x23, "job-state", 9);             // enum: 9 = completed
       }
       attrStr(0x44, "job-state-reasons", "none");
       attrStr(0x42, "job-uri", ("ipp://" + net.ip() + ":" + String(IPP_PORT) + "/lp/job/" + String(jid)).c_str());
@@ -1605,6 +1624,7 @@ void handleIpp(WiFiClient c) {
     ippResp += (char)0x03;                         // end-of-attributes
     bool stored = true;                            // endJob verdict (below)
     bool truncated = false;                        // transfer ended before all
+    bool answered = false;                         // 2.6.3: spool loop already sent the response
                                                    // promised bytes (denied below)
     // stream the document data (after the attr groups) into the spool.
     // Handles both Content-Length and chunked transfer via BodyStream, and
@@ -1654,6 +1674,21 @@ void handleIpp(WiFiClient c) {
           if (queue.ramRefused(slot)) { ramOver = true; break; }
         spoolBytes += (size_t)r;
         recvBytes = hdrAte + (uint32_t)spoolBytes;   // badge/[dbg]/OLED pulse while spooling
+        // 2.6.3 (field report 12, logs (1)/(2)): keep the panel and the
+        // OLED ALIVE while the phone's body streams in. With a healthy
+        // sender the socket is NEVER empty - bs.read() returns immediately
+        // every pass - so BodyStream's src_.pump() (which carries the
+        // web-accept and the OLED service) never ran: the badge stayed at
+        // its boot value ("загрузка 0 Б" on the screen the whole transfer,
+        // the web panel hung, and setRecvProgress in loop() never executed
+        // because loop() does not turn during a receive). Now every 64 KiB
+        // of accepted body pays one pump(): the display line and the web
+        // panel update ~30 times over a 2 MB job - the phone sees them
+        // through the /badge poll that panelPump answers.
+        if ((spoolBytes & 0xFFFF) < (uint32_t)r) {
+          display.setRecvProgress(recvBytes, recvTotal);
+          panelPump();                 // OLED + LED + web + LPT poll
+        }
         }
         if (full) logln("[ipp] спул переполнен: задание отброшено (не влезло во флэш)");
         // 2.6.0: ramRefused now fires only when flash itself refused the
@@ -1668,21 +1703,47 @@ void handleIpp(WiFiClient c) {
         // returned to IDLE - the RECEIVING line showed a frozen "0 Б".
         // Zeroing BOTH fields here matches the raw-path finalize.)
         uint32_t jid = queue.jobId(slot);    // 0 after endJob - capture first
-        stored = queue.endJob(slot, truncated || full || ramOver);
-        rawActive[slot] = false;
-        if (opId == 0x0006) { ippOpenSlot = -1; ippOpenJobId = 0; }
+        // 2.6.3 (field report 12, logs (1)/(2)): ANSWER FIRST, FINALIZE
+        // AFTER. endJob() moves the whole PSRAM stage into LittleFS - for
+        // the field 1.96 MB job that is ~10-20 s of flash erase/program
+        // while the phone's TCP connection sits open with NOTHING being
+        // written to it. The phone's IPP client gives up on the silent
+        // socket, RSTs it, the remaining body bytes never arrive, and
+        // bs.read() returns -1 -> truncated -> the job that had arrived
+        // in full gets DENIED ("Print-Job: 1959331 B - DENIED (truncated
+        // transfer)" in log (1) - the transfer was fine until the silence;
+        // the retry then hit the empty-line resync hole and died with
+        // the framing 400). The response now leaves BEFORE the flash
+        // work and endJob() runs once the socket is served; every
+        // verdict field (truncated/full/ramOver) is already known here.
+        uint16_t deny = truncated ? 0x0400 : (full || ramOver) ? 0x0503 : 0;
+        if (deny) {
+          ippResp = ippResp.substring(0, statusOff) + (char)(deny >> 8) + (char)(deny & 255) +
+                    ippResp.substring(statusOff + 2);
+        }
+        c.print(ippResp);               // verdict to the client NOW
         logf("[ipp] %s: %u B (job %u)%s\n",
                       opId == 0x0006 ? "Send-Document" : "Print-Job",
                       (unsigned)spoolBytes, (unsigned)jid,
                       truncated ? " - DENIED (truncated transfer)" :
                       ramOver ? " - DENIED (больше ОЗУ+флэш спула)" :
-                      stored ? " stored" : " DENIED");
+                      " - stored");
+        // 2.6.3: the job-state registry says COMPLETED from this instant -
+        // the answer above already told the phone job-state 9, and any
+        // follow-up Get-Job-Attributes/Get-Jobs poll must agree with it
+        // (a poll hitting 3 here would re-open the spooler window wprint
+        // just closed on our own answer).
+        if (!truncated && !ramOver && !full) queue.markJobState(jid, 9);
+        stored = queue.endJob(slot, truncated || full || ramOver);
+        rawActive[slot] = false;
+        if (opId == 0x0006) { ippOpenSlot = -1; ippOpenJobId = 0; }
         // IDLE only from RECEIVING - see the slot-taking comment above: never
         // clobber PRINTING, or the running job's decoder restarts mid-file.
         if (engState == EngineState::RECEIVING) {
           engState = EngineState::IDLE;
           display.setState(uiFor(engState));
         }
+        answered = true;               // the c.print below must not repeat
       }
     }
     if ((opId == 0x0002 || opId == 0x0005) && slot < 0) {
@@ -1691,18 +1752,22 @@ void handleIpp(WiFiClient c) {
       // error - the client can hold its job and retry later.
       ippResp = ippResp.substring(0, statusOff) + (char)0x05 + (char)0x06 +
                 ippResp.substring(statusOff + 2);
-    } else if (slot >= 0 && !stored) {
+    } else if (slot >= 0 && !stored && !answered) {
       // refused BEFORE spooling (disk full / too many concurrent jobs), the
       // flash filled mid-transfer, or the transfer was truncated: tell the
       // client honestly instead of "OK" + a vanishing/half job. RFC 8011:
       // 0x0503 = server-error-device-error (our side is full/broken),
       // 0x0400 = client-error-bad-request (truncated request body).
+      // 2.6.3: a Print-Job/Send-Document that reached the spool loop is
+      // answered INSIDE it (answered=true) before endJob(); only the
+      // pre-spool refusals (slot taken, canStore false, endJob reject
+      // before any byte) still land here.
       uint16_t deny = truncated ? 0x0400 : 0x0503;
       ippResp = ippResp.substring(0, statusOff) + (char)(deny >> 8) + (char)(deny & 255) +
                 ippResp.substring(statusOff + 2);
     }
     // final status text into the serial verdict line
-    c.print(ippResp);
+    if (!answered) c.print(ippResp);    // 2.6.3: answered already inside the spool loop
   } else {
     // unsupported operation (e.g. CUPS Get-Notifications): respond with
     // client-error-operation-not-supported (0x040C) and a VALID attribute
