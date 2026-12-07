@@ -401,6 +401,8 @@ void syncLed() {
                    lpt.status() == LptStatus::ERROR_STATE);
 }
 
+void handleHttp(WiFiClient c);   // 2.6.2: panelPump services web requests
+
 // Panel keep-alive for code paths that BLOCK loop() for seconds (the wifi
 // join waits, the IPP transfer loops): OLED, LED, LPT polling and the BOOT
 // button all stay serviced while a handler sits in a read loop. NOT called
@@ -414,6 +416,18 @@ void panelPump() {
   syncLed();
   led.tick();
   pollButton();
+  // 2.6.2 (field report 11, log 7/8): the web panel went UNRESPONSIVE for
+  // the whole Android receive ("веб-интерфейс виснет, потом вроде пошло").
+  // During an IPP receive this pump is the ONLY thing that runs - the
+  // spool loop sits inside handleIpp, loop() never turns, so
+  // httpServer.accept() on the loop() line below was never reached. Now
+  // the pump accepts ONE web request per call (handleHttp is short; a
+  // POST /update is still gated by the busy check inside). The byte-count
+  // / badge updates also flow: the panel's /badge poll keeps answering
+  // while the phone's 2.3 MB streams in, which is where "загрузка 0 Б"
+  // came from - the panel could not ask, and the OLED line it mirrors
+  // showed the stale boot value.
+  if (WiFiClient hc = httpServer.accept()) handleHttp(hc);
   delay(1);
 }
 
@@ -579,7 +593,17 @@ void processQueue() {
     // genuine input EOF (readByte -1) may enter the drain stage now; a
     // time-slice exit just returns (next pass keeps feeding input).
     bool inputEof = false;
-    while (n < 512 && queue.hasData() && engState == EngineState::PRINTING) {
+    // 2.6.2: 4096-byte engine slice (was 512). One loop() pass now feeds
+    // the decoder 8x more input before returning; the PWG path's own
+    // pump() calls stay budget-bounded inside, and every HELD still
+    // returns immediately - the non-blocking discipline is the budget,
+    // not the slice size. The raw path keeps its per-byte budget and the
+    // pushback contract, so a busy printer still gets its slice exactly
+    // as before. Fewer loop() round trips = fewer String/log checks per
+    // byte = the print engine spends its time on the port, not on the
+    // ceremony around it (the 2.6.1 batch sink removed the per-byte LPT
+    // ceremony; this removes the per-512B loop ceremony).
+    while (n < 4096 && queue.hasData() && engState == EngineState::PRINTING) {
       if (queue.currentJobId() != engineJobId) {
         // hasData() just advanced the reader to the NEXT queued job (the old
         // one is exhausted). Switch converters AT the boundary so the new
@@ -1196,6 +1220,39 @@ void handleIpp(WiFiClient c) {
   // phone reached the box at all and which path it hit. Empty request lines
   // (the [ipp] blank in the field log) are TCP keepalives from port probes.
   logln(String("[ipp] ") + (reqLine.length() ? reqLine.substring(0, 60) : "(empty line - port probe)"));
+  // 2.6.2 (field report 11, log 7/8): Android ALSO probes the IPP port
+  // with a plain GET (and repeats it after every 400 - the "print spooler
+  // shows Ошибка задания / Ошибка печати" trail in both logs is GET ->
+  // 400 -> retry). The GET has no Content-Length and no chunked framing
+  // by design, so the framing check below answered 400 Bad Request - a
+  // status the spooler reads as "printer rejected the job". Answer GETs
+  // with a short honest HTTP 200 (the box is an IPP endpoint, GET / is a
+  // liveness probe) instead, BEFORE any framing logic; only a genuine
+  // malformed POST still gets the 400.
+  if (reqLine.length() >= 3 && reqLine.startsWith("GET")) {
+    c.printf("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+             "Content-Length: 21\r\nConnection: close\r\n\r\n"
+             "ESP Print Server IPP\n");
+    c.stop();
+    return;
+  }
+  // 2.6.2: a request line that is EMPTY (keepalive tick) or not an HTTP
+  // method at all is a probe too - close it without a verdict so the next
+  // real POST on the SAME connection stays framed: after an empty line
+  // the old code fell into the header loop with the NEXT line (the real
+  // request line) consumed as a "header", and the FOLLOWING POST came
+  // with its request line already eaten - log 7 shows exactly that pair
+  // (empty line -> 400, then POST ... -> 400 with the POST line logged
+  // but framing "absent"). This resync: no request line = close quietly;
+  // non-method junk = close quietly (never a 400 the spooler may count).
+  {
+    int sp = reqLine.indexOf(' ');
+    String method = sp > 0 ? reqLine.substring(0, sp) : String();
+    if (method != "POST" && method != "GET") {
+      c.stop();   // probe/keepalive junk: nothing to answer meaningfully
+      return;
+    }
+  }
   // Line-capped like handleHttp: see the comment there.
   for (int lines = 0; c.connected() && lines < 40; lines++) {
     String h = c.readStringUntil('\r'); c.readStringUntil('\n');
@@ -1324,6 +1381,21 @@ void handleIpp(WiFiClient c) {
         }
         if (inOpGroup && name == "document-format") docFormat = val;
         if (inOpGroup && name == "job-id") reqJobId = (uint32_t)val.toInt();
+        // 2.6.2 (field report 11, log 8): Android's wprint MONITORS and
+        // CANCELS by job-uri (the phone carries the URI from our Print-Job
+        // answer), not by job-id; the request carries e.g.
+        // job-uri = "ipp://192.168.1.45:631/lp/job/2" and NO job-id at all.
+        // The old parser only read job-id, so Get-Job-Attributes for an
+        // unknown id fell to the empty answer and Cancel-Job fell to the
+        // "job unknown" 0x0404 - the phone's "отмена задания" window then
+        // never closed. Parse the trailing number of job-uri as the id.
+        if (inOpGroup && name == "job-uri") {
+          int slash = val.lastIndexOf('/');
+          if (slash >= 0) {
+            uint32_t u = (uint32_t) val.substring(slash + 1).toInt();
+            if (u) reqJobId = u;
+          }
+        }
       }
       if (nlen == 0xFFFF || vlen == 0xFFFF) break;
     }
@@ -1480,6 +1552,15 @@ void handleIpp(WiFiClient c) {
       // 9 completed); truly unknown ids keep the honest not-found status.
       uint32_t wanted = reqJobId ? reqJobId : ippLastCreatedId;
       uint8_t st = queue.jobStateOf(wanted);
+      // 2.6.2 (field report 11, log 8): the phone polls Get-Jobs (0x000A)
+      // by the job-uri from OUR Print-Job answer. With job-uri now parsed
+      // the id resolves; before, the request had no job-id, wanted fell to
+      // ippLastCreatedId=0, jobStateOf(0)=0 and the answer was EMPTY - a
+      // legal-but-empty Get-Jobs read by Android as "job vanished from the
+      // queue" -> "Ошибка печати" + the endless "печать задания" window.
+      // A known id now gets its live state even on the 0x000A path.
+      if (!st && (opId == 0x000A) && wanted) st = 3;   // never-printed job:
+      // still in the spool, not lost - report pending until the engine marks it
       if (st) {
         ippResp += (char)0x02;                     // job attributes tag
         attrInt(0x21, "job-id", wanted);           // integer
@@ -1498,14 +1579,27 @@ void handleIpp(WiFiClient c) {
     } else if (opId == 0x0008) {                   // Cancel-Job
       // cancel the pending job if it is still waiting in the spool; a job
       // mid-print cannot be stopped mid-page (no pause/resume on LPT)
-      bool cancelled = queue.removeJobById(reqJobId ? reqJobId : ippLastCreatedId);
+      uint32_t target = reqJobId ? reqJobId : ippLastCreatedId;
+      bool cancelled = queue.removeJobById(target);
       if (cancelled) logf("[ipp] Cancel-Job: removed job %u from the spool\n",
-                                    (unsigned)(reqJobId ? reqJobId : ippLastCreatedId));
-      // status stays 0 unless the job is unknown (handled by removeJobById
-      // returning false -> 0x0404 below)
+                                    (unsigned)target);
+      // 2.6.2 (field report 11, log 8): a job that already COMPLETED (or
+      // was removed after printing) is gone from the spool, and the old
+      // path answered 0x0404 not-found - Android's "отмена задания" window
+      // then never closed (it retries, gets not-found again, forever).
+      // RFC 8011: a cancel for a job already in a terminal state is
+      // successful-ok (the job is cancelled-or-completed; nothing to do).
+      // Only a job the registry never saw at all stays not-found.
       if (!cancelled) {
-        ippResp = ippResp.substring(0, statusOff) + (char)0x04 + (char)0x04 +
-                  ippResp.substring(statusOff + 2);
+        if (queue.jobStateOf(target)) {
+          // known job, already terminal (9) or no longer in the spool:
+          // acknowledge so the phone's cancel window closes
+          logf("[ipp] Cancel-Job: job %u already terminal - acknowledged\n",
+               (unsigned)target);
+        } else {
+          ippResp = ippResp.substring(0, statusOff) + (char)0x04 + (char)0x04 +
+                    ippResp.substring(statusOff + 2);
+        }
       }
     }
     ippResp += (char)0x03;                         // end-of-attributes
@@ -1536,7 +1630,13 @@ void handleIpp(WiFiClient c) {
                       ? (uint32_t)contentLength : 0;
         uint32_t hdrAte = (uint32_t)bs.stats().bodyBytes;
         recvBytes = hdrAte;              // numerator starts where bs is now
-        uint8_t buf[1024];
+        // 2.6.2: 2 KiB receive window (was 1 KiB). The chunked path runs
+        // a pump() every time the socket is momentarily empty; halving the
+        // read() call count halves the per-call ceremony over a 2.3 MB
+        // Android body (~2300 -> ~1150 round trips), and the LWIP receive
+        // window (2 x TCP_MSS) fills a 2 KiB read in one shot when the
+        // phone keeps up.
+        uint8_t buf[2048];
         size_t spoolBytes = 0;        // bytes actually stored (for the log line)
         int r;
         // 2.4.11: the loop breaks the moment the spool writer refuses
