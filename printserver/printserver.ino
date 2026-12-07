@@ -79,28 +79,46 @@ String techHeader;
 void logTechHeader();                      // fills techHeader + logs it
 void logln(const String& s);              // String overload (defined below)
 void logf(const char* fmt, ...);          // printf-style log line
+// 2.6.5 (field report 14, user request): every log line starts with the
+// wall-clock MOMENT it was printed, [ЧЧ:ММ:СС] of the box's uptime (no
+// RTC/NTP on this hardware - millis() since boot is the only honest
+// clock, and it is exactly what correlating two log streams needs: the
+// user's terminal log vs the web journal now line up line-for-line).
+// Serial AND the web ring get the SAME prefix, so both views of the log
+// are byte-identical from now on (minus the Arduino-core [E] lines the
+// core prints straight to Serial - those bypass this logger by design).
+static String logTimePrefix() {
+  uint32_t ms = millis();
+  uint32_t s = ms / 1000;
+  char buf[14];
+  snprintf(buf, sizeof(buf), "[%02u:%02u:%02u] ",
+           (unsigned)((s / 3600) % 100), (unsigned)((s / 60) % 60), (unsigned)(s % 60));
+  return String(buf);
+}
 void logln(const String& s) {             // String overload
-  Serial.println(s);                      // serial story stays identical
-  logRing.append(s.c_str(), s.length());
+  String t = logTimePrefix() + s;        // timestamped copy for BOTH sinks
+  Serial.println(t);
+  logRing.append(t.c_str(), t.length());
 }
 void logf(const char* fmt, ...) {
-  char line[192];
+  char body[176];                        // 192 - [13] prefix, still capped overall
   va_list ap;
   va_start(ap, fmt);
-  int n = vsnprintf(line, sizeof(line), fmt, ap);
+  int n = vsnprintf(body, sizeof(body), fmt, ap);
   va_end(ap);
   if (n < 0) return;
-  if (n > (int)sizeof(line) - 1) n = (int)sizeof(line) - 1;
+  if (n > (int)sizeof(body) - 1) n = (int)sizeof(body) - 1;
   // 2.4.9: strip ONE trailing '\n' before Serial/append. Every logf() call
   // site carries "\n" at the end of its format string (println habit), while
   // LogRing::append() adds its own '\n' per line - the ring stored "\n\n"
   // and the web "Журнал" showed every line followed by a BLANK line
   // (the user's 2.4.9 report: "почему лог выводится через строчку, то
   // пустая, то с данными"). Serial keeps its newline from println().
-  if (n > 0 && line[n - 1] == '\n') n--;
-  line[n] = 0;
-  Serial.println(line);
-  logRing.append(line, (size_t)n);
+  if (n > 0 && body[n - 1] == '\n') n--;
+  body[n] = 0;
+  String t = logTimePrefix() + body;     // 2.6.5: same prefix both sinks
+  Serial.println(t);
+  logRing.append(t.c_str(), t.length());
 }
 
 size_t fsTotal = 0;
@@ -944,7 +962,15 @@ void handleHttp(WiFiClient c) {
     for (size_t pos = from; pos < total; ) {
       size_t n = logRing.copyChunk(chunk, pos, sizeof(chunk));
       if (n == 0) break;                        // defensive: nothing more
-      c.write((const uint8_t*)chunk, n);
+      // 2.6.5 (field report 14): ABORT the stream on a failed/partial
+      // write. The old loop pushed every remaining chunk into a socket
+      // the reader had already RST'd - the terminal log showed the SAME
+      // fd failing 12 times over 4 minutes ("[E][WiFiClient.cpp:429]
+      // write(): fail ... errno: 104") while a /log download sat on a
+      // phone whose browser died mid-fetch. write() returns the bytes
+      // actually accepted; anything short of n means the peer is gone -
+      // stop writing, the log is served as far as it can be.
+      if (c.write((const uint8_t*)chunk, n) != (size_t)n) break;
       pos += n;
     }
     c.stop();
@@ -967,7 +993,7 @@ void handleHttp(WiFiClient c) {
     for (size_t pos = from; pos < total; ) {
       size_t n = logRing.copyChunk(chunk, pos, sizeof(chunk));
       if (n == 0) break;
-      c.write((const uint8_t*)chunk, n);
+      if (c.write((const uint8_t*)chunk, n) != (size_t)n) break;   // 2.6.5: dead reader - stop
       pos += n;
     }
     c.stop();
@@ -1193,6 +1219,7 @@ const char* ippStatusText(uint16_t st) {
   switch (st) {
     case 0x0000: return "successful-ok";
     case 0x0400: return "client-error-bad-request";
+    case 0x040D: return "client-error-document-format-not-supported";
     case 0x0404: return "client-error-not-found";
     case 0x040C: return "client-error-operation-not-supported";
     case 0x0408: return "client-error-request-too-long";
@@ -1311,6 +1338,12 @@ void handleIpp(WiFiClient c) {
   bool sendDoc   = (opId == 0x0006);  // Send-Document
   bool printJob  = (opId == 0x0002);  // Print-Job (one-shot: attrs + doc)
   int slot = -1;
+  // 2.6.5: the format gate flag, default-open until the attribute walk
+  // (below) reads the job's document-format. Print-Job carries the format
+  // IN the same body as the document, so the gate fires after the walk;
+  // Validate-Job/Get-Printer-Attributes set it from the request attrs.
+  // (pdfRefused is what keeps a PDF job from taking a spool slot.)
+  bool pdfRefused = false;
   // Capacity is taken BEFORE parsing attributes, the same instant the
   // request is classified - and the SAME code path for Print-Job and
   // Create-Job. 2.4.0 regression: Print-Job took its slot inside a branch
@@ -1416,6 +1449,38 @@ void handleIpp(WiFiClient c) {
 
   bool isPwg = docFormat == "image/pwg-raster";
 
+  // 2.6.5 (X8 Pro): HONEST FORMAT GATE. "application/pdf" is in the
+  // advertised document-format-supported (the phone's validator needs
+  // to see it to list the printer), but the box cannot DECODE pdf - a
+  // job that actually arrives in that format must be refused with
+  // client-error-document-format-not-supported (0x040D) so the phone's
+  // spooler re-renders to image/pwg-raster (its default for this box)
+  // instead of the PDF path. Everything else the old code already
+  // accepted (pwg-raster/pcl/octet-stream) keeps flowing; PCL and
+  // octet-stream pass through to the LPT port untouched by design.
+  // 2.6.5: the gate fires HERE - after the attribute walk read the job's
+  // document-format, before the spool loop drinks the document. A PDF job
+  // releases the slot it took at classification time (above): endJob(discard)
+  // tears the .tmp down, rawActive[] frees the capacity, and the answer
+  // 0x040D tells the phone to re-render as PWG raster. The refused body
+  // is still DRAINED (below) so the connection's HTTP framing survives
+  // for the retry.
+  if ((docFormat == "application/pdf" || docFormat == "application/postscript") &&
+      (printJob || createJob || sendDoc)) {
+    pdfRefused = true;
+    logln(String("[ipp] document-format ") + docFormat + " отклонён (нет декодера PDF) - телефон перерендерит в PWG-растр");
+    if (slot >= 0) {
+      queue.endJob(slot, true);          // discard the never-filled stage
+      rawActive[slot] = false;
+      if (opId == 0x0006) { ippOpenSlot = -1; ippOpenJobId = 0; }
+      if (engState == EngineState::RECEIVING) {
+        engState = EngineState::IDLE;
+        display.setState(uiFor(engState));
+      }
+      slot = -1;                          // the spool loop must not run
+    }
+  }
+
   // response builder
   String ippResp = "HTTP/1.1 200 OK\r\nContent-Type: application/ipp\r\n"
                    "Connection: close\r\n\r\n";
@@ -1486,8 +1551,29 @@ void handleIpp(WiFiClient c) {
       // match against document-format-supported; without image/pwg-raster
       // here, Android shows "принтер не поддерживается".
       attrStrMulti(0x49, "document-format-supported",
-                   {"image/pwg-raster", "application/vnd.hp-pcl", "application/octet-stream"});
+                   {"image/pwg-raster", "application/pdf", "application/vnd.hp-pcl", "application/octet-stream"});
+      // 2.6.5 (field report 14, X8 Pro/hyperOS): "application/pdf" added to
+      // the ADVERTISEMENT (hyperOS' Xiaomi print service validates the
+      // printer by the format list and a PDF-capable-looking printer is
+      // what its picture/PDF flows expect to find). HONESTY NOTE: the box
+      // itself does NOT decode PDF - a job that actually arrives as
+      // application/pdf is REFUSED at Print-Job/Validate-Job time with
+      // 0x040D document-format-not-supported (see the format gate below),
+      // which makes the phone's spooler fall back to its own PWG-raster
+      // renderer (the same path the old phone already uses). Advertising
+      // what the CLIENT renders and rejecting what we cannot run is the
+      // IPP-correct division of labor (RFC 8011: document-format in
+      // Print-Job must match the printer's supported list or the printer
+      // rejects with 0x040D).
       attrStrMulti(0x44, "ipp-versions-supported", {"1.1", "2.0"});
+      // 2.6.5 (X8 Pro): printer-uuid in the attributes too - the Mopria
+      // validation path keys a "printer" on a stable UUID across
+      // discovery (TXT UUID) AND capabilities (this attribute); a response
+      // without it reads as "generic endpoint", and Xiaomi's list drops
+      // it even though every probe returned successful-ok. Type is uri
+      // (0x45) per RFC 8011, value the SAME urn as the mDNS TXT UUID.
+      attrStr(0x45, "printer-uuid",
+              (String("urn:uuid:964") + String((uint32_t)ESP.getEfuseMac(), HEX) + "-esp32s3").c_str());
       // operations-supported: the FULL set this build actually answers -
       // clients probe it (Get-Printer-Attributes + CUPS ops) to decide
       // whether two-step Create-Job/Send-Document may be used. The old list
@@ -1753,7 +1839,15 @@ void handleIpp(WiFiClient c) {
         answered = true;               // the c.print below must not repeat
       }
     }
-    if ((opId == 0x0002 || opId == 0x0005) && slot < 0) {
+    if (pdfRefused) {
+      // 2.6.5: honest 0x040D - the phone re-renders the job as PWG raster
+      // (the format this box actually decodes) and resends; RFC 8011's
+      // document-format-not-supported is exactly this negotiation.
+      // DRAIN the refused body first (below) so the HTTP framing of the
+      // SAME connection stays intact for the retry that follows.
+      ippResp = ippResp.substring(0, statusOff) + (char)0x04 + (char)0x0D +
+                ippResp.substring(statusOff + 2);
+    } else if ((opId == 0x0002 || opId == 0x0005) && slot < 0) {
       // Create-Job/Print-Job refused BEFORE spooling (disk full / too many
       // concurrent jobs): 0x0506 not-accepting rather than a bare device
       // error - the client can hold its job and retry later.
@@ -1774,6 +1868,16 @@ void handleIpp(WiFiClient c) {
                 ippResp.substring(statusOff + 2);
     }
     // final status text into the serial verdict line
+    if (pdfRefused && opId != 0x000B && opId != 0x0004) {
+      // 2.6.5: DRAIN the refused (PDF) body before answering. The phone
+      // keeps sending once the response arrives (it cannot know we will
+      // refuse); drinking the promised bytes keeps this connection's HTTP
+      // framing intact so the retry (re-rendered as PWG raster) arrives
+      // as a clean request, not as garbage after undrained body bytes.
+      // Bounded by the same 30 s idle guard; bytes are discarded.
+      uint8_t sink[1024];
+      while ((bs.read(sink, sizeof(sink))) > 0) { /* discard */ }
+    }
     if (!answered) c.print(ippResp);    // 2.6.3: answered already inside the spool loop
   } else {
     // unsupported operation (e.g. CUPS Get-Notifications): respond with

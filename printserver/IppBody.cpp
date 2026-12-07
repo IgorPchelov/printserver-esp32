@@ -59,6 +59,17 @@ int BodyStream::read(uint8_t* buf, size_t n) {
   if (err_) return -1;
   if (n == 0) return 0;
   size_t out = 0;
+  // 2.6.5 (field report 14): PARTIAL RETURN. The loop below used to sit
+  // until the FULL n (2 KiB) arrived - a slow sender (phone rendering the
+  // raster on the fly, 1.1 KB/s in the field log) left our side holding a
+  // half-filled call while the socket had bytes IT could ACK: the phone's
+  // TCP window only opens when lwip's buffer drains into OUR read, and
+  // with a full-2-KiB-or-nothing read that feedback loop limps. Now the
+  // contract is recv()-like: BLOCK until the first byte (idle guard
+  // applies), then return EVERYTHING currently readable - the ACK cycle
+  // completes sooner, the phone's send window opens earlier, and its own
+  // 15-s CUPS write deadline (httpSetTimeout in ipp_print.c) never trips.
+  bool first = true;
   // overall inactivity guard: no payload byte for idleTimeoutMs_ = dead peer
   // 2.6.4 (field report 13, logs 1-3): the guard used to count LOOP PASSES,
   // not milliseconds - `++idle > idleTimeoutMs_` with idle counted per empty
@@ -93,6 +104,12 @@ int BodyStream::read(uint8_t* buf, size_t n) {
       else if (src_.nowMs() - idleStart > idleTimeoutMs_) {
         err_ = true; st_.truncated = true; return out ? (int)out : -1;
       }
+      // 2.6.5 partial-return (see the top comment): once ANY byte is in
+      // hand, an empty socket means "sender's turn is over for now" -
+      // hand the bytes we HAVE back to the spool loop (it ACKs, writes,
+      // pumps the panel) instead of sitting on them for a fuller buffer.
+      if (!first && out) return (int)out;
+      first = false;
       continue;
     }
     // CHUNKED
@@ -138,6 +155,10 @@ int BodyStream::read(uint8_t* buf, size_t n) {
     else if (src_.nowMs() - idleStart > idleTimeoutMs_) {
       err_ = true; st_.truncated = true; return out ? (int)out : -1;
     }
+    // 2.6.5 partial-return (see the top comment): same contract on the
+    // chunked path - bytes in hand + empty socket = return them now.
+    if (!first && out) return (int)out;
+    first = false;
   }
   return (int)out;
 }
