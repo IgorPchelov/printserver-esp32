@@ -59,12 +59,25 @@ public:
   // (printer busy over the write budget); FAIL = dead sink, abort job.
   enum class Sink : uint8_t { OK = 0, HOLD, FAIL };
   typedef Sink (*OutFn)(void* ctx, uint8_t b);
+  // 2.6.1 (field report 10): OPTIONAL batch sink - one call per WHOLE ring
+  // drain instead of one call per byte. A per-byte sink costs a
+  // writeByteBudget() round trip per PCL byte: each round trip re-runs the
+  // acceptance wait + strobe handshake (~80-120 us on a live printer), and
+  // a 518 KB Android page (259 000 output bytes) burned ~30 s of pure
+  // per-byte overhead on top of the printer's own pace. The batch sink
+  // gets the whole contiguous run from the ring at once (still
+  // budget-bounded: the sink returns HOLD when IT wants to give the loop a
+  // slice). Legacy per-byte sinks keep working: begin(out, ctx) leaves
+  // batchOut null and pump() falls back to the byte loop.
+  typedef Sink (*BatchOutFn)(void* ctx, const uint8_t* buf, size_t len);
+  void setBatchOut(BatchOutFn fn) { batchOut = fn; }
 
   // feed() verdict; FAIL == 0 so `if (!feed(b))` keeps working.
   enum class Feed : uint8_t { FAIL = 0, OK, HELD };
 
   void begin(OutFn out, void* ctx) {
     this->out = out; this->ctx = ctx;
+    batchOut = nullptr;      // fresh decoder state: legacy sink only (2.6.1)
     phase = Phase::SYNC;
     fill = 0; syncVal = 0;
     pages = rowsOut = inRow = outRow = 0;
@@ -173,13 +186,30 @@ public:
     uint32_t start = millis();
     for (;;) {
       resumeEmit();
-      if (!out) { oHead = 0; oCount = 0; }   // no sink: discard
+      if (!out && !batchOut) { oHead = 0; oCount = 0; }  // no sink: discard
       if (oCount == 0 && pendEmit == Emit::NONE) return Feed::OK;
       if (oCount == 0) continue;             // ring empty + pending: a unit
                                              // just generated above; fall into
                                              // the send loop with it
       if (outFailed) return Feed::FAIL;
       if (millis() - start > budgetMs) return Feed::HELD;
+      // 2.6.1: batch sink - drain the contiguous run in ONE call. The ring
+      // is 640 B and rows wrap rarely; a run still ends at the ring's tail
+      // (a wrapped remainder keeps its own contiguous span), so the sink
+      // sees at most two spans per full ring. HOLD from the sink returns
+      // immediately (the whole remaining run retries next pump()).
+      if (batchOut) {
+        size_t run = OBUF - oHead < oCount ? OBUF - oHead : oCount;
+        Sink s = batchOut(ctx, obuf + oHead, run);
+        if (s == Sink::FAIL) {
+          outFailed = true; lastErr = "output stalled";
+          return Feed::FAIL;
+        }
+        if (s == Sink::HOLD) return Feed::HELD;
+        oHead = (oHead + run) % OBUF;
+        oCount -= run;
+        continue;
+      }
       Sink s = out(ctx, obuf[oHead]);
       if (s == Sink::FAIL) {
         outFailed = true; lastErr = "output stalled";
@@ -222,6 +252,7 @@ private:
   // One deferred emission unit at a time; input pauses while one is set.
   enum class Emit : uint8_t { NONE, PROLOGUE, ROW, EPILOGUE };
   OutFn out = nullptr; void* ctx = nullptr;
+  BatchOutFn batchOut = nullptr;   // 2.6.1: optional whole-run sink (setBatchOut)
   Phase phase = Phase::SYNC;
   uint32_t syncVal = 0, fill = 0;
   uint8_t hdr[PWG_HDR_SIZE];

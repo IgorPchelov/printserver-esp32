@@ -151,7 +151,23 @@ void PrintQueue::rescan() {
 }
 
 bool PrintQueue::canStore() {
-  return (size_t)LittleFS.totalBytes() - (size_t)LittleFS.usedBytes() > QUEUE_FREE_MARGIN;
+  // 2.6.1 (field report 10): cached verdict. usedBytes() is a full
+  // littlefs metadata walk; the IPP 0x000B answer quotes this on every
+  // Android poll (several per print job), and each walk stalled the
+  // printing loop for tens of ms - the spooler's state question itself
+  // slowed the print it was asking about. The cache refreshes at most
+  // once a second (fresh after endJob/purge boundaries via canStoreAt_=0)
+  // and is ALSO invalidated by the writer's own accounting: the cached
+  // verdict never lags behind reality by more than one poll cycle.
+  uint32_t now = millis();
+  if (canStoreAt_ == 0 || (int32_t)(now - canStoreAt_) >= 1000) {
+    bool ok = (size_t)LittleFS.totalBytes() - (size_t)LittleFS.usedBytes()
+              > QUEUE_FREE_MARGIN;
+    canStore_ = ok;
+    canStoreAt_ = now;
+    return ok;
+  }
+  return canStore_;
 }
 
 // 2.4.11: headroom the writer must leave on the FS. The 2.4.10 field crash
@@ -255,6 +271,11 @@ void PrintQueue::write(int clientId, const uint8_t* buf, size_t len) {
         if (!writers[clientId]) { ramRefused_[clientId] = true; return; }
         freeBytesCheckedAt_ = 0;   // spill just changed the FS state: re-walk
       }
+      // FALL THROUGH to the flash writer below with buf/len = the tail:
+      // the stage is full, the writer is open, the bytes must reach flash
+      // (2.6.1 host-test catch: the early `return` here never sent the
+      // tail, so a spilled job finalized as the stage ALONE - 1024 of
+      // 2560 B in the probe - the "spill" never actually spilled).
     } else {
       if (len) {
         memcpy(stageBuf_[clientId] + stageLen_[clientId], buf, len);
@@ -309,6 +330,7 @@ void PrintQueue::write(int clientId, const uint8_t* buf, size_t len) {
   }
   size_t w = writers[clientId].write(buf, len);
   if (w < len) writerFailed_[clientId] = true;   // truncated write: flash full
+
   writerBytes[clientId] += w;
   // 2.4.17: keep the cache honest - every stored byte is one flash byte less
   // (littlefs may overcommit metadata, but the REAL walk runs at least once
@@ -350,32 +372,72 @@ bool PrintQueue::endJob(int clientId, bool cancel) {
     // finalizing a half file.
     if (writers[clientId]) {
       // flash-direct job (no PSRAM), or a SPILLED job (2.6.0): the .tmp
-      // writer already holds the bytes past the stage. Append the stage
-      // tail (the FIRST stageLen bytes of the job that stayed in RAM),
-      // close, rename - one sequential append, still off the client's
-      // transfer path (the peer is answered by now). A spill job's stage
-      // tail sits at the FRONT of the file: the spill writer started at
-      // byte stageLen and wrote from there, so the append completes the
-      // file front-to-back after the fact.
+      // writer already holds the bytes past the stage. A spill job's RAM
+      // part is the FIRST stageLen bytes of the job, the .tmp holds the
+      // REST - so the correct file is [stage][.tmp tail], and the tail is
+      // re-sequenced BELOW (2.6.1: the 2.6.0 append produced
+      // [tail][stage] - a rotated file; log2: a 2 496 739 B Android job
+      // "printed" nothing and died as "[pwg] dropped: bad sync" because
+      // the PWG decoder met the raster's MIDDLE first).
+      bool spilled = stageBuf_[clientId] && stageLen_[clientId];
       bool ok = true;
-      for (size_t off = 0; ok && off < stageLen_[clientId]; ) {
-        // headroom guard on the append, same as the writer path: never
-        // walk the littlefs allocator into the completely-full zone.
-        if (freeBytesCache_ == (size_t)-1 ||
-            freeBytesCache_ <= WRITE_HEADROOM) {
-          freeBytesCache_ = freeBytes();
-          freeBytesCheckedAt_ = millis();
+      if (spilled) {
+        // Re-sequence [stage][tail] WITHOUT spare RAM: the stage is FULL at
+        // spill time (spare = 0), so the 2.6.0/2.6.1-attempt-1 plans of
+        // buffering the tail in RAM could never work. Robust plan with the
+        // littlefs surface we have (open/write/rename/remove, no seek):
+        //   1. close the spill writer (its tail bytes become visible);
+        //   2. write the STAGE part to a SECOND temp file S;
+        //   3. rewrite tmp as [S content] then [tmp content] by copying both
+        //      back-to-back through the stage buffer as a 4 KiB window;
+        //   4. rename/remove S. Only flash capacity can fail it - honest
+        //      discard, same contract as 2.5.0.
+        // (2.6.1: probe pinned the bug - endJob finalized stage ALONE.)
+        if (writers[clientId]) { writers[clientId].close(); writers[clientId] = File(); }
+        String stagePath = jobPath(id + 900000, false);      // unique, removed after
+        {
+          File f = LittleFS.open(stagePath, "w");
+          ok = (bool)f;
+          size_t off = 0;
+          while (ok && off < stageLen_[clientId]) {
+            size_t chunk = stageLen_[clientId] - off;
+            if (chunk > 4096) chunk = 4096;
+            size_t w = f.write(stageBuf_[clientId] + off, chunk);
+            if (w != chunk) { ok = false; break; }
+            off += chunk;
+          }
+          f.close();
         }
-        if (freeBytesCache_ <= WRITE_HEADROOM) { ok = false; break; }
-        size_t chunk = stageLen_[clientId] - off;
-        if (chunk > 4096) chunk = 4096;
-        size_t w = writers[clientId].write(stageBuf_[clientId] + off, chunk);
-        if (w != chunk) { ok = false; break; }
-        off += chunk;
-        if (freeBytesCache_ != (size_t)-1) freeBytesCache_ -= chunk;
+        if (ok) {
+          // copy stage-file + tail-file back into tmp (open "w" TRUNCATES:
+          // the tail's original copy is still needed - read it from the
+          // stage-side? No: truncate after both sources are readable).
+          File srcTail = LittleFS.open(tmp, "r");
+          File srcStage = LittleFS.open(stagePath, "r");
+          File dst = LittleFS.open(stagePath + "2", "w");   // third name, safe
+          ok = (bool)srcTail && (bool)srcStage && (bool)dst;
+          uint8_t win[1024];
+          for (int phase = 0; ok && phase < 2; phase++) {
+            File& src = phase == 0 ? srcStage : srcTail;
+            size_t r;
+            while (ok && (r = src.read(win, sizeof(win))) > 0) {
+              size_t w = dst.write(win, r);
+              if (w != r) { ok = false; break; }
+            }
+          }
+          srcTail.close(); srcStage.close(); dst.close();
+          LittleFS.remove(tmp);
+          if (ok) LittleFS.rename(stagePath + "2", tmp);
+          LittleFS.remove(stagePath);
+          LittleFS.remove(stagePath + "2");
+        }
       }
-      writers[clientId].close();
-      writers[clientId] = File();
+      // 2.6.1 fix (host-test catch): close the .tmp writer BEFORE the
+      // rename - littlefs (and the host shim verbatim) refuses renaming
+      // an OPEN file, so rename-then-close left the job invisible to
+      // hasData() (pending=1, no .ok file) - the flash-direct path
+      // regressed. Spilled jobs already closed theirs above.
+      if (writers[clientId]) { writers[clientId].close(); writers[clientId] = File(); }
       if (ok) {
         LittleFS.rename(tmp, jobPath(id, true) + (writerIsPwg[clientId] ? "w" : ""));
         pending++;
@@ -417,6 +479,7 @@ bool PrintQueue::endJob(int clientId, bool cancel) {
   writerIsPwg[clientId] = false;
   writerFailed_[clientId] = false;
   ramRefused_[clientId] = false;
+  canStoreAt_ = 0;   // 2.6.1: endJob changed the FS - canStore() re-walks
   return finalized;
 }
 
@@ -513,6 +576,7 @@ void PrintQueue::dropCurrent() {
     reader.close();
     LittleFS.remove(jobPath(curId, true) + (curIsPwg ? "w" : ""));
     if (pending > 0) pending--;
+    canStoreAt_ = 0;   // 2.6.1: FS changed - canStore() re-walks
   }
 }
 

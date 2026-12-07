@@ -461,6 +461,32 @@ PwgToPcl::Sink pwgOut(void*, uint8_t b) {
   }
 }
 
+// 2.6.1 (field report 10): BATCH sink - the converter's whole contiguous
+// ring run in ONE call, via ParallelPort::writeBlockBudget(). The per-byte
+// pwgOut above re-ran the full Centronics acceptance ceremony for EVERY
+// PCL byte: a 518 KB Android page is ~259 000 output bytes, and at
+// ~80-120 us of pure per-byte overhead (acceptance wait + strobe +
+// confirm) that is ~25 s of ceremony ON TOP of the printer's own pace.
+// Field evidence: the same page printed faster from the raw 9100 path,
+// which has far less per-byte overhead - "эти же данные socket печатает
+// моментально, Android долго". The batch run shares one budget; a
+// mid-run busy stops it with the prefix counted, pump() retries from the
+// remainder - the engine stays non-blocking exactly as before.
+PwgToPcl::Sink pwgOutBatch(void*, const uint8_t* buf, size_t len) {
+  size_t done = 0;
+  ParallelPort::WriteResult r =
+      lpt.writeBlockBudget(buf, len, PWG_PUMP_BUDGET_MS, &done);
+  printBytes += done;
+  switch (r) {
+    case ParallelPort::WriteResult::OK:
+      return PwgToPcl::Sink::OK;
+    case ParallelPort::WriteResult::DESELECTED:
+      return PwgToPcl::Sink::FAIL;      // engine holds/drops by port status
+    default:
+      return PwgToPcl::Sink::HOLD;      // budget out mid-run: retry the rest
+  }
+}
+
 // Set up (or tear down) the converters for the queue's CURRENT job. Called at
 // the IDLE->PRINTING start AND at every job boundary inside the byte loop:
 // the engine must never stream a new job through the previous job's setup -
@@ -495,6 +521,7 @@ void engineSwitchJob() {
   queue.markJobState(engineJobId, 5);   // processing: engine feeds this job now
   if (queue.currentJobIsPwg()) {
     pwg.begin(pwgOut, nullptr);    // fresh decoder state for the new job
+    pwg.setBatchOut(pwgOutBatch);  // 2.6.1: whole-run LPT writes (see above)
     pwgActive = true;
     pwgFailed = false;
     logln("[pwg] job is image/pwg-raster -> converting to PCL");

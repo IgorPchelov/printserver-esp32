@@ -46,6 +46,26 @@ public:
   //     retrying is pointless until it comes back.
   enum class WriteResult : uint8_t { OK, TIMEOUT, DESELECTED };
   WriteResult writeByteBudget(uint8_t b, uint32_t budgetMs);
+  // 2.6.1 (field report 10): whole-run transfer. The per-byte
+  // writeByteBudget() costs a full acceptance-wait round trip per byte
+  // (~80-120 us on a live printer: BUSY-watch + strobe + confirm); the PWG
+  // converter generated ~259 000 of those for one 518 KB Android page and
+  // the pure per-byte overhead was tens of seconds ON TOP of the
+  // printer's own pace (field log 10-1: the same data via raw 9100 printed
+  // in ~2/3 the time because the raw engine writes bytes with far less
+  // ceremony per byte). writeBlockBudget() runs ONE acceptance wait, then
+  // strobes the whole run back-to-back under the SAME budget semantics:
+  //   OK with *done < len  - budget expired mid-run (caller retries the
+  //                          rest after servicing the panel)
+  //   TIMEOUT            - the FIRST byte never went out (printer busy
+  //                          for the whole budget; nothing was sent)
+  //   DESELECTED         - port dead/deselected, nothing sent
+  // A hold mid-run keeps the already-strobed prefix counted in *done; the
+  // caller retries from buf+done, byte-contract intact.
+  // Same quiet-port fast path as writeByteBudget: a confirmed passive
+  // sink gets strobed with the fast gap and never stalls a page.
+  WriteResult writeBlockBudget(const uint8_t* buf, size_t len,
+                               uint32_t budgetMs, size_t* done = nullptr);
 
   // --- Status ------------------------------------------------------
   LptStatus status();                    // debounced current status

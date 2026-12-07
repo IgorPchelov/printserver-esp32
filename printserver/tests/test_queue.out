@@ -171,8 +171,13 @@ ok:   spill: flash writer alive
 ok:   spill: endJob finalizes
 ok:   spill: job pending
 ok:   spill: spilled job servable
-ok:   spill: round-trip exact (stage front + spill tail)
+ok:   spill: round-trip exact, byte positions intact (stage front + spill tail - NOT rotated)
+ok:   spill: the sync word still leads the file after re-sequencing
 ok:   spill: queue empty after drain
+ok:   spill2: startJob opens
+ok:   spill2: endJob finalizes (multi-chunk spill)
+ok:   spill2: servable
+ok:   spill2: byte-exact order over uneven chunks
 ok:   spillfull: startJob opens
 host_littlefs/littlefs/lfs.c:689:error: No more free space 0xb
 ok:   spillfull: capacity exhausted latches a refusal

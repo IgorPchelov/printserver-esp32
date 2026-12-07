@@ -596,6 +596,12 @@ int main() {
     // -- (b2) 2.6.0 SPILL: a job bigger than the stage spills to flash
     // and still finalizes; the spilled+staged bytes round-trip in order
     // (stage holds the FIRST cap bytes, the .tmp writer takes the rest).
+    // 2.6.1 (field report 10, log2): the data is NON-UNIFORM - a real PWG
+    // stream has a 4-byte sync + 1796-B headers per page, and the 2.6.0
+    // re-sequencing bug (tail appended after stage instead of the stage
+    // written first) produced a ROTATED file. A uniform 'z' payload
+    // cannot detect rotation; this pattern (byte value = offset & 0xFF,
+    // plus a fake "RaS2"-alike sync at the head) pins the exact order.
     {
       lfsGlueFormat();
       PrintQueue q;
@@ -603,7 +609,9 @@ int main() {
       uint8_t* stage = (uint8_t*)malloc(1024);
       q.testInstallStage(0, stage, 1024);
       CHECK(q.startJob(0), "spill: startJob opens");
-      std::string doc(2560, 'z');          // stage 1024 + spill 1536
+      std::string doc;                       // 2560 B: stage 1024 + spill 1536
+      doc += "RaS2";                         // PWG-ish sync at the FRONT
+      for (size_t i = 4; i < 2560; i++) doc += (char)(i & 0xFF);
       q.write(0, (const uint8_t*)doc.data(), doc.size());
       CHECK(!q.ramRefused(0), "spill: within stage+flash, NOT refused");
       CHECK(!q.writerFailed(0), "spill: flash writer alive");
@@ -611,8 +619,32 @@ int main() {
       CHECK(q.pendingCount() == 1, "spill: job pending");
       CHECK(q.hasData(), "spill: spilled job servable");
       std::string out = drain(q);
-      CHECK(out == doc, "spill: round-trip exact (stage front + spill tail)");
+      CHECK(out == doc, "spill: round-trip exact, byte positions intact "
+                        "(stage front + spill tail - NOT rotated)");
+      CHECK(out.compare(0, 4, "RaS2") == 0,
+            "spill: the sync word still leads the file after re-sequencing");
       CHECK(!q.hasData(), "spill: queue empty after drain");
+      free(stage);
+    }
+
+    // -- (b2b) spill written in MULTIPLE chunks (the 2.6.0 field shape:
+    // IPP 1 KiB chunks), same order verdict --
+    {
+      lfsGlueFormat();
+      PrintQueue q;
+      q.begin();
+      uint8_t* stage = (uint8_t*)malloc(1024);
+      q.testInstallStage(0, stage, 1024);
+      CHECK(q.startJob(0), "spill2: startJob opens");
+      std::string doc;
+      for (size_t i = 0; i < 4096; i++) doc += (char)((i * 7 + 3) & 0xFF);
+      for (size_t off = 0; off < doc.size(); off += 1000) {   // uneven chunks
+        size_t n = doc.size() - off < 1000 ? doc.size() - off : 1000;
+        q.write(0, (const uint8_t*)doc.data() + off, n);
+      }
+      CHECK(q.endJob(0, false), "spill2: endJob finalizes (multi-chunk spill)");
+      CHECK(q.hasData(), "spill2: servable");
+      CHECK(drain(q) == doc, "spill2: byte-exact order over uneven chunks");
       free(stage);
     }
 

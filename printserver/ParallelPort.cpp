@@ -262,6 +262,39 @@ ParallelPort::WriteResult ParallelPort::writeByteBudget(uint8_t b, uint32_t budg
   return WriteResult::OK;
 }
 
+ParallelPort::WriteResult ParallelPort::writeBlockBudget(
+    const uint8_t* buf, size_t len, uint32_t budgetMs, size_t* doneOut) {
+  // 2.6.1 (field report 10): whole-run transfer. Calling writeByteBudget()
+  // per byte would re-run the full acceptance wait + strobe round trip
+  // (~80-120 us each on a live printer) - 259 000 of them per Android
+  // page burned ~30 s of pure ceremony; the raw 9100 path (far less
+  // per-byte overhead) printed the same data ~1.5x faster. Here the run
+  // shares ONE budget: each byte is still strobed + confirmed (quiet fast
+  // path, BUSY-fell or ACK - a live printer's BUSY-fall gates the next
+  // strobe, the contract did not get weaker), but the run stops for the
+  // panel the moment the budget expires with bytes still queued.
+  if (doneOut) *doneOut = 0;
+  if (!buf || !len) return WriteResult::OK;
+  uint32_t start = millis();
+  size_t done = 0;
+  while (done < len) {
+    // wait for acceptance with the REMAINING run budget (not a fresh
+    // per-byte one): a printer busy across the whole budget ends the
+    // run with the prefix already sent, and the caller retries buf+done
+    uint32_t left = (uint32_t)(budgetMs) - (millis() - start);
+    ParallelPort::WriteResult r = writeByteBudget(buf[done], left);
+    if (r == WriteResult::OK) {
+      done++;
+      if (doneOut) *doneOut = done;
+      continue;
+    }
+    // TIMEOUT (budget out) / DESELECTED: prefix already counted in *done;
+    // the caller resumes from buf+done after the panel slice
+    return r;
+  }
+  return WriteResult::OK;
+}
+
 void ParallelPort::poll() {
   // Self-healing wiring mask: a line asserting its active level IS driven
   // by a real printer, so mark it wired from now on. A floating line,

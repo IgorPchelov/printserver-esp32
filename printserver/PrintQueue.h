@@ -56,7 +56,14 @@ public:
   // cancelled, empty, or write-failed (flash filled mid-transfer) jobs are
   // removed - a truncated file must never print as a half page.
   bool endJob(int clientId, bool cancel);
-  bool canStore();                           // flash space available
+  // canStore() walks LittleFS.usedBytes() - a full metadata walk over the
+  // 8 MB slice (thousands of flash reads). The IPP Get-Printer-Attributes
+  // answer quotes it in printer-is-accepting-jobs, and Android polls that
+  // every few seconds while a print runs - 2.6.1 (field report 10, the
+  // "заблокировано" spooler streaks): the walk now re-runs at most once
+  // per second and serves a cached verdict between; the WRITE path keeps
+  // its own accounting cache (freeBytesCache_) and never uses this one.
+  bool canStore();                           // flash space available (cached 1/s)
   // 2.4.11: free spool bytes (total - used, clamped). The writer stops at
   // WRITE_HEADROOM above zero so littlefs's allocator is never fed a
   // completely-full FS - on the DEVICE that path crashes inside lfs_alloc
@@ -203,6 +210,9 @@ private:
   size_t   stageCap_ = 0;                   // per-slot stage bytes; 0 = PSRAM off
   bool     ramHealthy_ = true;              // 2.5.3: stages held the pattern
   char     ramTestFail_[56] = {0};          // 2.5.3: slot/off/want/got evidence
+  // 2.6.1 canStore() cache (see the comment there): verdict + stamp.
+  bool     canStore_ = true;
+  uint32_t canStoreAt_ = 0;
   // rolling job-state registry (jobStateOf/markJobState), oldest replaced
   uint32_t histIds[JOB_HISTORY] = {0};
   uint8_t  histStates[JOB_HISTORY] = {0};
