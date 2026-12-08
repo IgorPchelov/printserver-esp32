@@ -33,6 +33,7 @@
 #include <LittleFS.h>
 #include <Update.h>                     // OTA: write the uploaded bin into the
 #include <esp_system.h>                // 2.5.3 flight recorder: esp_reset_reason()
+#include <esp_ota_ops.h>              // 2.6.12: esp_ota_get_app_description()
 // 2.5.3 flight recorder: the ledger's ESP32 glue (PSRAM gate + the one
 // instance) lives in BootGate.cpp so the Arduino prototype generator
 // cannot touch the extern "C" linker hook it needs.
@@ -220,6 +221,22 @@ void bootReport() {
 //    began nowhere).
 void logTechHeader() {
   techHeader = String(FIRMWARE_NAME) + " " + FIRMWARE_VERSION + "\n";
+  // 2.6.12 (field report 21): the build's identity. The field box runs a
+  // REBUILT-from-source image (their Arduino IDE toolchain), not my
+  // shipped .bin - two field panics printed ELF SHAs that match neither
+  // my shipped bins nor my local build, and every crash decode against
+  // my ELF was garbage because of it. From now on the panic line "ELF
+  // file SHA256: XXXX..." can be compared against THIS line's sha:
+  // match -> my build, no match -> a foreign rebuild (and a crash in it
+  // is not decodable by me). The ESP-IDF exposes the embedded sha via
+  // esp_app_get_description()->app_elf_sha256 (8 bytes shown, the same
+  // truncation the panic handler prints).
+  {
+    const esp_app_desc_t* app = esp_ota_get_app_description();
+    char sha[17];
+    for (int i = 0; i < 8; i++) snprintf(sha + 2 * i, 3, "%02x", app->app_elf_sha256[i]);
+    techHeader += String("билд: sha256 ") + String(sha) + "\n";
+  }
   techHeader += String("чип: ") + ESP.getChipModel() +
                 " rev." + String(ESP.getChipRevision()) +
                 ", флэш " + String((ESP.getFlashChipSize() + 524287) / 1048576) + " МБ";
@@ -2564,6 +2581,21 @@ void loop() {
         }
         // 5 bytes that are NOT HTTP/PDF: a real print stream. Commit the
         // slot and write the prefix as the job's first bytes.
+        // 2.6.12 (field report 21): the ghost-job guard. Both crash boots
+        // woke to "purged 2 queued job(s)" and a spool at 5864/8064 KiB -
+        // crashed transfers leave their .ok/.tmp remnants, and the NEXT
+        // job's spill then works against a half-full flash the operator
+        // cannot see from outside (q=0 at accept time lies: those files
+        // are there). Before accepting a NEW raw job, sweep the queue of
+        // stale leftovers: no printer activity + old files = junk from
+        // a previous crashed attempt. The engine is idle here (RECEIVING
+        // only transitions from IDLE), so a sweep cannot kill a live job.
+        if (queue.pendingCount() > 0 && engState == EngineState::IDLE &&
+            !queue.hasData()) {
+          logf("[q] очистка: %d зависшее задание(й) с прошлого раза удалено(ы) перед приёмом\n",
+               queue.pendingCount());
+          queue.purgeQueue();
+        }
         if (!queue.canStore() || !queue.startJob(i)) {
           logln("[raw] first byte refused: flash full - dropping connection");
           rawClients[i].stop();
@@ -2585,7 +2617,12 @@ void loop() {
           display.setState(UiState::RECEIVING);
         }
       }
-      uint8_t buf[512];
+      // 2.6.12 (field report 21): 512 -> 2048 B chunks. The crash backtrace
+      // (both field panics) passes through the per-chunk write machinery
+      // ~11 000 times a minute at 512 B; 4x fewer passes through every
+      // layer of the path. Also halves the loop's per-byte overhead during
+      // the spill phase, which is the actual receive-rate limiter.
+      uint8_t buf[2048];
       int n = rawClients[i].read(buf, min(av, (int)sizeof(buf)));
       if (n > 0) {
         rawLastByte[i] = millis();         // a REAL byte: re-arm the reaper
