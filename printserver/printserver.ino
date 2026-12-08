@@ -577,9 +577,32 @@ void processQueue() {
   }
   if (engState == EngineState::PRINTING) {
     LptStatus st = lpt.status();
+    // 2.6.7 (field report 16): the paper-out WAIT is honest, but the
+    // operator who walked away comes back to "Заданий в очереди: 4"
+    // with no hint WHY the queue is not moving. One reminder line per
+    // minute into the log names the stall and the exit: add paper, or
+    // clear the queue from the web panel (/queue-clear, new button).
+    static uint32_t paperWaitLastMs = 0;
+    static uint32_t paperWaitSinceMs = 0;
     if (st == LptStatus::PAPER_OUT || st == LptStatus::ERROR_STATE) {
       display.setPrinterStatus(st);      // keep job, wait for operator
+      uint32_t now = millis();
+      if (paperWaitSinceMs == 0) paperWaitSinceMs = now;
+      if (now - paperWaitLastMs >= 60000UL) {
+        paperWaitLastMs = now;
+        logf("[q] печать стоит: %s, заданий в очереди %d (%lu c) - "
+             "вставьте бумагу или очистите очередь на веб-панели\n",
+             st == LptStatus::PAPER_OUT ? "нет бумаги" : "ошибка принтера",
+             queue.pendingCount(),
+             (unsigned long)((now - paperWaitSinceMs) / 1000UL));
+      }
       return;
+    }
+    if ((st == LptStatus::ONLINE || st == LptStatus::BUSY) && paperWaitSinceMs) {
+      // printing resumed after the wait: reset the reminder timers so a
+      // NEW paper-out starts a fresh 60 s cadence
+      paperWaitLastMs = 0;
+      paperWaitSinceMs = 0;
     }
     // Printer KNOWN to be connected (SELECT driven high at least once) but
     // deselected right now (powered off / offline button): hold the job and
@@ -893,9 +916,13 @@ void handleHttp(WiFiClient c) {
     // file is named printserver-log-<ip>.txt. "Перезагрузить ESP" POSTs
     // /reboot (see below) after a confirm(); the endpoint refuses while
     // a job prints - the response text explains that, so the alert reads
-    // honest rather than "nothing happened".
+    // honest rather than "nothing happened". 2.6.7 (field report 16):
+    // "Очистить очередь" POSTs /queue-clear after a confirm() - the four
+    // jobs that sat in the spool behind a paper-out printer had no way
+    // out short of a reboot; the button names what it will drop.
     body += "<h2 style='font-size:1.1em'>Журнал</h2>"
             "<button id=savelog>Сохранить журнал</button> "
+            "<button id=clrq>Очистить очередь</button> "
             "<button id=reboot>Перезагрузить ESP</button> "
             "<span id=rbmsg class=hint></span>"
             "<details open><summary class=hint>последние события прошивки</summary>"
@@ -914,6 +941,12 @@ void handleHttp(WiFiClient c) {
             "document.body.appendChild(a);a.click();"
             "setTimeout(function(){URL.revokeObjectURL(a.href);a.remove();},2000);"
             "}).catch(()=>{});};"
+            "document.getElementById('clrq').onclick=function(){"
+            "if(!confirm('Удалить все задания из очереди принт-сервера?'))return;"
+            "var m=document.getElementById('rbmsg');m.textContent='...';"
+            "fetch('/queue-clear',{method:'POST'}).then(r=>r.text().then(t=>{"
+            "m.textContent=r.ok?('Удалено: '+t):t;})).catch(()=>{m.textContent='сбой сети';});"
+            "setTimeout(function(){location.reload()},1500);};"
             "document.getElementById('reboot').onclick=function(){"
             "if(!confirm('Перезагрузить принт-сервер? Неисполненное задание будет удалено.'))return;"
             "var m=document.getElementById('rbmsg');m.textContent='...';"
@@ -997,6 +1030,26 @@ void handleHttp(WiFiClient c) {
       pos += n;
     }
     c.stop();
+  } else if (method == "POST" && path == "/queue-clear") {
+    // 2.6.7 (field report 16): "Очистить очередь" button. The field story
+    // behind it: the panel said "Заданий в очереди: 4" with the printer
+    // out of paper for a long stretch - four jobs sat in the spool with
+    // no way to drop them short of a reboot (which also purges, but
+    // kills WiFi for half a minute). A mid-print job cannot be stopped
+    // mid-page (same LPT truth as /reboot), so the endpoint refuses ONLY
+    // while a page is actually coming out of the engine; queued-but-not-
+    // printing jobs are dropped by purgeQueue() (.tmp writers torn down,
+    // .ok/.okw files removed, pending recount) and the response names the
+    // count so the user sees it worked.
+    if (engState == EngineState::PRINTING || engState == EngineState::RECEIVING) {
+      httpSendCode(c, 503, "Service Unavailable", "text/plain; charset=utf-8",
+                   String("Нельзя очищать очередь во время печати/приёма задания."));
+    } else {
+      int dropped = queue.purgeQueue();
+      logf("[web] очередь очищена с панели: удалено %d заданий\n", dropped);
+      httpSend(c, "text/plain; charset=utf-8",
+               String("ОК. Удалено заданий: ") + String(dropped));
+    }
   } else if (method == "POST" && path == "/reboot") {
     // 2.4.9 (user request): a "Перезагрузить ESP" button on the panel.
     // Refused while printing or with jobs queued (mirrors the /update gate):
@@ -1322,7 +1375,15 @@ void handleIpp(WiFiClient c) {
     else if (h.startsWith("expect:") && h.indexOf("100-continue") >= 0) expect100 = true;
   }
   if (contentLength == -1 && !chunked) {
-    logln("[ipp] refused: neither Content-Length nor chunked framing - 400");
+    // 2.6.7 (field report 16): a POST with no framing that arrives right
+    // behind a big Print-Job is the phone's CUPS keepalive (httpWaitEOF
+    // pipeline artifact - the NEXT request's first bytes ride the same
+    // TCP stream); the phone retries it on a fresh connection seconds
+    // later and succeeds (the field log: three 400s, then the same
+    // poll answered successful-ok). The 400 ANSWER stays (honest HTTP,
+    // and a dropped socket is indistinguishable from a dead box) but
+    // the log line no longer reads like a refusal of a REAL job.
+    logln("[ipp] keepalive-POST без фрейминга (телефон перешлёт на новом сокете) - 400");
     // answer, do not just drop the socket: a silently dropped connection is
     // indistinguishable from a dead box and the client retries forever
     c.printf("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -1695,7 +1756,32 @@ void handleIpp(WiFiClient c) {
       // A known id now gets its live state even on the 0x000A path.
       if (!st && (opId == 0x000A) && wanted) st = 3;   // never-printed job:
       // still in the spool, not lost - report pending until the engine marks it
-      if (st) {
+      if (opId == 0x000A) {
+        // 2.6.7 (field report 16, the OLD phone's spooler never closes):
+        // Get-Jobs without a resolvable job-uri (the phone's monitor
+        // lists ALL jobs) got the EMPTY answer above - an empty job list
+        // is IPP-legal, but the phone's print monitor reads it as "no
+        // job in any state" and its notification window stays open
+        // forever (the paper came out, the box says completed, the
+        // phone still shows "печать..."). The registry IS a list - the
+        // last JOB_HISTORY jobs with their states - answer with ALL of
+        // them; a monitor that matched its job by uri/id finds it with
+        // job-state=9 and closes the window; a client that asked for
+        // not-completed jobs sees the honest per-job states. The
+        // 0x0009 path (single Get-Job-Attributes) is unchanged: an
+        // unknown id there must answer not-found (0x0404), not a list.
+        for (uint32_t i = 0; i < PrintQueue::JOB_HISTORY; i++) {
+          uint32_t id = queue.historyJobId(i);
+          if (!id) continue;
+          uint8_t s = queue.jobStateOf(id);
+          ippResp += (char)0x02;                   // job attributes tag
+          attrInt(0x21, "job-id", id);             // integer
+          attrInt(0x23, "job-state", s);           // enum: 3/5/9
+          attrStr(0x44, "job-state-reasons", "none");
+          attrStr(0x42, "job-uri",
+                  ("ipp://" + net.ip() + ":" + String(IPP_PORT) + "/lp/job/" + String(id)).c_str());
+        }
+      } else if (st) {
         ippResp += (char)0x02;                     // job attributes tag
         attrInt(0x21, "job-id", wanted);           // integer
         attrInt(0x23, "job-state", st);            // enum: 3/5/9 (see registry)
@@ -1708,8 +1794,7 @@ void handleIpp(WiFiClient c) {
                   ippResp.substring(statusOff + 2);
         ippResp += (char)0x02;                     // job attributes tag
       }
-      // Get-Jobs: registry is a rolling window, not a list - empty answer
-      // is legal (which-jobs=completed clients re-query attributes by id)
+      // Get-Jobs with no registry entries at all: empty answer stays legal
     } else if (opId == 0x0008) {                   // Cancel-Job
       // cancel the pending job if it is still waiting in the spool; a job
       // mid-print cannot be stopped mid-page (no pause/resume on LPT)

@@ -136,6 +136,28 @@ void PrintQueue::purgeAll() {
   dir.close();
 }
 
+// 2.6.7: runtime queue purge for the panel's "Очистить очередь" button
+// (see /queue-clear in printserver.ino). purgeAll() is the BOOT policy
+// (no writers can exist yet); this is the LIVE one: close every open
+// .tmp writer first (a JetDirect slot mid-spool would otherwise keep
+// writing into a removed file), then reuse the purgeAll() walk, then
+// rebuild the counters (pending recount + nextId advance). The caller
+// gates it on engState (never during PRINTING/RECEIVING).
+int PrintQueue::purgeQueue() {
+  for (int i = 0; i < MAX_CONCURRENT_JOBS; i++) {
+    if (writers[i]) { writers[i].close(); writers[i] = File(); }
+    writerFailed_[i] = false;
+    ramRefused_[i] = false;
+    stageLen_[i] = 0;               // any staged bytes die with the job
+  }
+  int before = pending;
+  purgeAll();                        // shared walk: removes files, advances nextId
+  rescan();                           // recount .ok/.okw from the directory
+  canStore_ = true; canStoreAt_ = 0; // FS changed: verdicts re-walk
+  freeBytesCache_ = (size_t)-1;      // cache invalid after mass removal
+  return before;
+}
+
 void PrintQueue::rescan() {
   pending = 0;
   File dir = LittleFS.open(QUEUE_FILES_PREFIX);

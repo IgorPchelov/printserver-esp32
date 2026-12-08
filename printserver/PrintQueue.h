@@ -116,6 +116,9 @@ public:
   static const uint32_t JOB_HISTORY = 8;         // remember the last N jobs
   uint8_t jobStateOf(uint32_t id) const;        // 0 = unknown
   void markJobState(uint32_t id, uint8_t state); // registry upkeep
+  uint32_t historyJobId(uint32_t i) const {     // 2.6.7: Get-Jobs listing
+    return i < JOB_HISTORY ? histIds[i] : 0;    // 0 = empty slot
+  }
   size_t usedBytes() const;
   // Spool PAYLOAD: the actual bytes of job files in /q (.tmp writers +
   // .ok/.okw finalized), NOT the filesystem's own metadata floor. The web
@@ -137,6 +140,10 @@ public:
   // How many queued jobs (both flavours) the last begin() removed from /q
   // (user-requested reboot policy). Diagnostic: 0 is not worth a log line.
   int purgedAtBoot() const { return purgedBoot; }
+  // 2.6.7: LIVE queue purge for the panel's "Очистить очередь" button
+  // (public; the boot purgeAll() below stays private to begin()).
+  // Closes open .tmp writers, removes every job file, recounts pending.
+  int purgeQueue();
   // 2.5.1 diagnostic: RAM spool installed (PSRAM present and staged).
   bool ramSpoolActive() const { return stageCap_ > 0; }
   size_t ramSpoolBytes() const { return stageCap_; }
