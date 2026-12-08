@@ -78,16 +78,16 @@ ok:   headroom test: startJob succeeds
 ok:   headroom test: writer starts healthy
 ok:   headroom test: monster write latches failure
 ok:   headroom test: FS never filled to the last block
-ok:   headroom test: writer stopped at/below the headroom
+ok:   headroom test: writer stopped at/below the 64-KiB floor
 ok:   headroom test: truncated job discarded
 ok:   startJob opens a writer
 ok:   endJob finalizes a complete job
 ok:   queue healthy after the headroom refusal
 ok:   field18 test: startJob succeeds
-ok:   field18 test: 24 KiB into a 64 KiB spool still writing
+ok:   field18 test: 200 KiB into the 512 KiB spool still writing
 ok:   field18 test: accounting sees the free space (payload-based)
 ok:   field18 test: true ceiling latches failure
-ok:   field18 test: stopped at/below the headroom
+ok:   field18 test: stopped at/below the 64-KiB floor
 ok:   startJob opens a writer
 ok:   endJob finalizes a complete job
 ok:   jobId: closed slot reports 0
@@ -186,7 +186,6 @@ ok:   spill2: byte-exact order over uneven chunks
 ok:   spill2: no .tmp scratch left after finalize
 ok:   spill2: queue drained - no .ok left either
 ok:   spillfull: startJob opens
-host_littlefs/littlefs/lfs.c:689:error: No more free space 0xb
 ok:   spillfull: capacity exhausted latches a refusal
 ok:   spillfull: job NOT finalized
 ok:   spillfull: nothing servable from the refusal

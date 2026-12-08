@@ -226,7 +226,8 @@ int main() {
   }
 
   // ---------- group 8: flash fills mid-transfer -> job discarded ----------
-  // The 64 KB RAM FS cannot hold ~200 KB. The sticky write-failure flag
+  // The host FS (512 KiB since 2.6.11, see LittleFS.h) cannot hold
+  // ~200 KiB below the 64-KiB floor. The sticky write-failure flag
   // (round-3 fix) must make endJob() discard the truncated job instead of
   // finalizing a file that would print as a half page.
   lfsGlueFormat();
@@ -236,7 +237,7 @@ int main() {
     CHECK(q.startJob(0), "startJob for the overflow test");
     uint8_t buf[1024];
     memset(buf, 'x', sizeof(buf));
-    for (int i = 0; i < 200; i++) q.write(0, buf, sizeof(buf));
+    for (int i = 0; i < 600; i++) q.write(0, buf, sizeof(buf));
     CHECK(!q.endJob(0, false), "overflowed job is NOT finalized (truncated)");
     CHECK(!q.hasData(), "overflowed job is not printable");
     CHECK(q.pendingCount() == 0, "overflowed job not counted");
@@ -255,7 +256,10 @@ int main() {
   // allocator is never handed a completely-full FS. Pin that contract:
   // after a monster write, writerFailed() latches AND freeBytes() never
   // dropped to zero (the headroom is exactly the cushion the allocator
-  // needed).
+  // needed). 2.6.11: the floor is 2x WRITE_HEADROOM (64 KiB) - the 2.6.10
+  // field box crashed in lfs_alloc at the last block even WITH the 32-KiB
+  // floor: littlefs metadata overcommit had eaten the margin the
+  // accounting could not see.
   lfsGlueFormat();
   {
     PrintQueue q;
@@ -264,15 +268,15 @@ int main() {
     CHECK(!q.writerFailed(0), "headroom test: writer starts healthy");
     uint8_t buf[1024];
     memset(buf, 'x', sizeof(buf));
-    for (int i = 0; i < 200; i++) {
+    for (int i = 0; i < 600; i++) {
       q.write(0, buf, sizeof(buf));
       if (q.writerFailed(0)) break;      // the spooler said stop (2.4.11)
     }
     CHECK(q.writerFailed(0), "headroom test: monster write latches failure");
     CHECK(q.freeBytes() > 0,
           "headroom test: FS never filled to the last block");
-    CHECK(q.freeBytes() <= WRITE_HEADROOM,
-          "headroom test: writer stopped at/below the headroom");
+    CHECK(q.freeBytes() <= WRITE_HEADROOM * 2,
+          "headroom test: writer stopped at/below the 64-KiB floor");
     CHECK(!q.endJob(0, false), "headroom test: truncated job discarded");
     // the queue still works after the refusal:
     spool(q, 1, "after-headroom", false);
@@ -289,10 +293,12 @@ int main() {
   // accounting: total - (open-writer bytes + finalized job file sizes),
   // with open .tmp files counted ONCE (host probe caught the first cut
   // double-counting them: free hit 0 with a 32-KiB writer on a 64-KiB
-  // disk). Pin the contract on the 64-KiB host FS: 24 KiB of data
-  // leaves 40 KiB "free" by the new math - comfortably over the 32-KiB
-  // headroom - so the writer must still be healthy, and freeBytes()
-  // must report ~40 KiB, not a metadata-drunk number.
+  // disk). 2.6.11: the host disk is 512 KiB (was 64) - the write floor
+  // grew to 64 KiB and the old disk could not fit it. Pin the contract:
+  // 200 KiB of data leaves ~300 KiB free by the new math - comfortably
+  // over the 64-KiB floor - so the writer must still be healthy, and
+  // freeBytes() must report the payload-based number, not a metadata-
+  // drunk one.
   {
     lfsGlueFormat();
     PrintQueue q;
@@ -300,20 +306,26 @@ int main() {
     CHECK(q.startJob(0), "field18 test: startJob succeeds");
     uint8_t buf[1024];
     memset(buf, 'x', sizeof(buf));
-    for (int i = 0; i < 24; i++) q.write(0, buf, sizeof(buf));
+    for (int i = 0; i < 200; i++) q.write(0, buf, sizeof(buf));
     CHECK(!q.writerFailed(0),
-          "field18 test: 24 KiB into a 64 KiB spool still writing");
-    CHECK(q.freeBytes() >= 32 * 1024,
+          "field18 test: 200 KiB into the 512 KiB spool still writing");
+    CHECK(q.freeBytes() >= 200 * 1024,
           "field18 test: accounting sees the free space (payload-based)");
-    // and the refusal still exists where it should: feed past the 32-KiB
+    // and the refusal still exists where it should: feed past the 64-KiB
     // headroom floor and confirm the latch + the honest margin left.
-    for (int i = 0; i < 100; i++) {
+    for (int i = 0; i < 400; i++) {
       q.write(0, buf, sizeof(buf));
       if (q.writerFailed(0)) break;
     }
     CHECK(q.writerFailed(0), "field18 test: true ceiling latches failure");
-    CHECK(q.freeBytes() <= WRITE_HEADROOM,
-          "field18 test: stopped at/below the headroom");
+    // 2.6.11: the refusal floor moved 32 -> 64 KiB (2x WRITE_HEADROOM).
+    // The field 2.6.10 box CRASHED in lfs_alloc at the literal last
+    // littlefs block: the 32-KiB floor passed a chunk when the walk said
+    // 33 KiB free, but littlefs's metadata overcommit had already eaten
+    // the real margin. 64 KiB keeps the allocator two orders of blocks
+    // away from its div-by-zero zone.
+    CHECK(q.freeBytes() <= WRITE_HEADROOM * 2,
+          "field18 test: stopped at/below the 64-KiB floor");
     q.endJob(0, true);                    // discard, keep the test moving
   }
 

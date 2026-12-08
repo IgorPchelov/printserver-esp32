@@ -1005,14 +1005,25 @@ void handleHttp(WiFiClient c) {
             // browser, seeded at the default 3; the server clamps and
             // echoes the applied level in the response text, and the echo
             // re-seeds the counter so refreshes stay honest.
+            // 2.6.11 (field report 20, "кнопки ничего не делают"): the
+            // 2.6.10 parser stripped every non-digit from the response
+            // "OK. Яркость: 8 из 8" and parseInt'd the CONCATENATED
+            // digits "88" -> the browser counter jumped to 88, every
+            // following click clamped to 8 and POSTed 8 forever - three
+            // button presses in the field log all say "уровень 8". Fix:
+            // the server response is now "OK L" (a bare number, the
+            // FIRST token digits only), and the parser takes parseInt of
+            // the response directly. The server-side /led handler sends
+            // the level as a bare number in 2.6.11.
             "window.ledLevel=3;"
             "function ledSet(l){l=Math.max(0,Math.min(8,l));"
             "var m=document.getElementById('ledmsg');m.textContent='...';"
             "fetch('/led',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},"
             "body:'level='+l}).then(r=>r.text().then(t=>{"
-            "var n=parseInt(t.replace(/[^0-9]/g,''));"
-            "if(!isNaN(n))window.ledLevel=n;"
-            "m.textContent=(r.ok?('яркость: '+n+' из 8 (0=выкл)'):t);"
+            "var n=parseInt(t,10);"
+            "if(isNaN(n)||n<0||n>8)n=l;"
+            "window.ledLevel=n;"
+            "m.textContent='яркость: '+n+' из 8 (0=выкл)';"
             "})).catch(()=>{m.textContent='сбой сети';});}"
             "document.getElementById('leddn').onclick=function(){ledSet(window.ledLevel-1);};"
             "document.getElementById('ledup').onclick=function(){ledSet(window.ledLevel+1);};"
@@ -1184,8 +1195,12 @@ void handleHttp(WiFiClient c) {
       File f = LittleFS.open("/led.cfg", "w");
       if (f) { f.write((const uint8_t*)one, 1); f.close(); }
       logf("[web] яркость RGB: уровень %u (0..8, 3 = прежний)\n", (unsigned)led.dim());
-      httpSend(c, "text/plain; charset=utf-8",
-               String("OK. Яркость: ") + String(led.dim()) + " из 8");
+      // 2.6.11: the body is a BARE number - the 2.6.10 text "OK. Яркость:
+      // 8 из 8" made the panel's parseInt glue the digits together ("88")
+      // and the browser counter jumped out of range (see the panel JS
+      // comment for the full story). Bare "L" is parseable by both the
+      // panel JS and a curl one-liner.
+      httpSend(c, "text/plain; charset=utf-8", String(led.dim()));
     }
   } else if (method == "GET" && path == "/wifi") {
     // Wi-Fi setup page: scanned network list (click to pick) AND manual
@@ -2011,6 +2026,11 @@ void handleIpp(WiFiClient c) {
         // spill (stage filled + flash full/exhausted) - the wording says
         // the real limit: stage + flash together.
         if (ramOver) logln("[ipp] задание больше спула (ОЗУ 1792 КБ + флэш 8064 КБ): разбейте документ");
+        // 2.6.11 (field report 20, user request): both IPP refusals reach
+        // the OLED as "переполнение памяти" - the same verdict the raw
+        // path now shows, so the operator can split the document and
+        // re-send it in halves regardless of transport.
+        if (full || ramOver) display.setError("переполнение памяти");
         recvTotal = 0;                  // 2.4.15: finalize clears the promise;
         recvBytes = 0;                  // 2.5.1: ...and the OLED line goes quiet
         // (log5 symptom "Написано на экране загрузка 0 чего-то байт": after a
@@ -2458,6 +2478,13 @@ void loop() {
       queue.endJob(i, true);
       logf("[raw] slot %d: спул переполнен (задание %s не влезло) - соединение закрыто, задание отброшено\n",
                     i, fmtBytes((unsigned long)recvBytes).c_str());
+      // 2.6.11 (field report 20, user request): the refusal lands on the
+      // OLED too - until now the box went straight from "Загрузка данных"
+      // to "готов" and the only trace of a dropped 5 MB job was a serial
+      // line. The user asked to SEE "Переполнение памяти" so a document
+      // can be re-sent in halves. setError's transient text shows until
+      // the next state change, exactly long enough to read it.
+      display.setError("переполнение памяти");
       rawClients[i].stop();
       rawActive[i] = false;
       rawDead[i] = false;
@@ -2581,6 +2608,9 @@ void loop() {
         if (queue.ramRefused(i)) {
           queue.endJob(i, true);
           logln("[raw] задание больше спула (ОЗУ 1792 КБ + флэш 8064 КБ) - соединение закрыто, задание отброшено");
+          // 2.6.11: same OLED verdict as the flash refusal - the operator
+          // sees WHY the job vanished and can split the document.
+          display.setError("переполнение памяти");
           rawClients[i].stop();
           rawActive[i] = false;
           rawDead[i] = false;

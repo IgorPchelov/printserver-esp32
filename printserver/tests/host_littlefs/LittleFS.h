@@ -136,9 +136,14 @@ public:
     return b > 0 ? (size_t)b * BLOCK_SIZE : 0;
   }
 
-  // RAM geometry (small on purpose: the disk-full test needs to fill it)
+  // RAM geometry. 2.6.11: 16 blocks (64 KiB) was too small once the
+  // write-refusal floor grew to 2x WRITE_HEADROOM = 64 KiB - the floor
+  // covered the WHOLE disk and every first write refused. 128 blocks
+  // (512 KiB) restores the field ratio (floor = 12.5% of the disk, the
+  // device: 64 KiB of 8 MiB = 0.8%) and still fills fast in the
+  // capacity-exhaustion tests (64-KiB chunks, <= 8 loops).
   static const size_t BLOCK_SIZE = 4096;
-  static const size_t BLOCKS = 16;
+  static const size_t BLOCKS = 128;
 
 private:
   static std::string normPath(const String& p) {

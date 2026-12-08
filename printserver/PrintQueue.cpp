@@ -369,19 +369,24 @@ void PrintQueue::write(int clientId, const uint8_t* buf, size_t len) {
       freeBytesCheckedAt_ = now;
     }
     if (freeBytesCache_ <= WRITE_HEADROOM * 2) {
-      // Near-full zone: the accounting cache drifts against the real FS
-      // (littlefs commits metadata blocks the cache does not count), so a
-      // cache verdict here can lie in BOTH directions - refusing a job
-      // that still fits (host test: healthy spool after the monster job
-      // latched, because the cache said 32 KB while the walk said 37 KB)
-      // or writing past the headroom. Near the floor we pay the real walk
-      // again (this is at most a handful of chunks before the writer
-      // latches for good, and one walk is still cheaper than the old
-      // per-chunk policy).
+      // 2.6.11 (field report 20, THE CRASH): the write floor now sits at
+      // 2x WRITE_HEADROOM, not 1x. The 2.6.10 field log shows the box
+      // CRASHED (IntegerDivideByZero, littlefs lfs_alloc - the exact
+      // 2.4.10 signature) mid-spill at 5.87 MB with NO refusal line
+      // printed: the walk reported free just above the 32 KiB floor,
+      // the chunk went through, and littlefs's own metadata overcommit
+      // (CTZ pairs the accounting cache never counts) had the FS at its
+      // literal last block - the allocator's lookahead math divides by
+      // the remaining block count and dies. A 512 B chunk needs free >
+      // HEADROOM + chunk + metadata-pairs; the 64 KiB floor guarantees
+      // that for every chunk size we write (2 KiB max) with an order of
+      // magnitude of safety. The refusal floor and the re-walk zone now
+      // share the same 2x boundary - simpler to reason about, and the
+      // lost 32 KiB of a 8 MiB spool is 0.4% capacity.
       freeBytesCache_ = freeBytes();
       freeBytesCheckedAt_ = now;
     }
-    if (freeBytesCache_ <= WRITE_HEADROOM) {
+    if (freeBytesCache_ <= WRITE_HEADROOM * 2) {
       // honestly full (cache floor): refuse the chunk, latch the failure.
       // No writerBytes term here - the cache is ALREADY decremented by
       // every stored byte above, so adding the slot's written count back
@@ -392,7 +397,7 @@ void PrintQueue::write(int clientId, const uint8_t* buf, size_t len) {
       // or the accounting lied - the 2.6.8 field log showed a refusal
       // at 6.03 MB into an 8 MB spool with no way to see why.
       logf("[q] спул-флэш полон: свободно %u Б (лимит %u), записано заданием %u Б - запись остановлена\n",
-           (unsigned)freeBytesCache_, (unsigned)WRITE_HEADROOM,
+           (unsigned)freeBytesCache_, (unsigned)(WRITE_HEADROOM * 2),
            (unsigned)writerBytes[clientId]);
       writerFailed_[clientId] = true;
       return;
