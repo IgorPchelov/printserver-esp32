@@ -3,6 +3,7 @@
 // PWG decoder - is executed outside the firmware.
 #include <cstdio>
 #include <cstring>
+#include <cstdarg>
 #include <vector>
 #include <string>
 #include "../PrintQueue.h"
@@ -277,6 +278,43 @@ int main() {
     spool(q, 1, "after-headroom", false);
     CHECK(q.hasData() && drain(q) == "after-headroom",
           "queue healthy after the headroom refusal");
+  }
+
+  // ---------- group 8c (2.6.9, field report 18): freeBytes() counts FILE
+  // DATA, not littlefs metadata blocks ----------
+  // The 2.6.8 field log: a 5.7 MB Windows job was refused at 6.03 MB into
+  // an 8 MB spool (~2 MB still free) because freeBytes() subtracted
+  // usedBytes() - lfs_fs_size()*block_size, a METADATA-block count that
+  // grows with the skip-list structure, not with the payload. The new
+  // accounting: total - (open-writer bytes + finalized job file sizes),
+  // with open .tmp files counted ONCE (host probe caught the first cut
+  // double-counting them: free hit 0 with a 32-KiB writer on a 64-KiB
+  // disk). Pin the contract on the 64-KiB host FS: 24 KiB of data
+  // leaves 40 KiB "free" by the new math - comfortably over the 32-KiB
+  // headroom - so the writer must still be healthy, and freeBytes()
+  // must report ~40 KiB, not a metadata-drunk number.
+  {
+    lfsGlueFormat();
+    PrintQueue q;
+    q.begin();
+    CHECK(q.startJob(0), "field18 test: startJob succeeds");
+    uint8_t buf[1024];
+    memset(buf, 'x', sizeof(buf));
+    for (int i = 0; i < 24; i++) q.write(0, buf, sizeof(buf));
+    CHECK(!q.writerFailed(0),
+          "field18 test: 24 KiB into a 64 KiB spool still writing");
+    CHECK(q.freeBytes() >= 32 * 1024,
+          "field18 test: accounting sees the free space (payload-based)");
+    // and the refusal still exists where it should: feed past the 32-KiB
+    // headroom floor and confirm the latch + the honest margin left.
+    for (int i = 0; i < 100; i++) {
+      q.write(0, buf, sizeof(buf));
+      if (q.writerFailed(0)) break;
+    }
+    CHECK(q.writerFailed(0), "field18 test: true ceiling latches failure");
+    CHECK(q.freeBytes() <= WRITE_HEADROOM,
+          "field18 test: stopped at/below the headroom");
+    q.endJob(0, true);                    // discard, keep the test moving
   }
 
   // ---------- group 9: jobId() accessor (IPP job-id/job-uri regression) ----
@@ -782,4 +820,11 @@ int main() {
 
   printf(failures ? "\n%d FAILURES\n" : "\nALL QUEUE TESTS PASSED\n", failures);
   return failures ? 1 : 0;
+}
+
+// 2.6.9: PrintQueue::write() logs the spool-full refusal with measured
+// numbers (the .ino's logf on the device). Host build link stub.
+void logf(const char* fmt, ...) {
+  (void)fmt;                                 // quiet on host; numbers are
+  va_list ap; va_start(ap, fmt); va_end(ap); // checked via the return path
 }

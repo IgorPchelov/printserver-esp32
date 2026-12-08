@@ -83,6 +83,11 @@ ok:   headroom test: truncated job discarded
 ok:   startJob opens a writer
 ok:   endJob finalizes a complete job
 ok:   queue healthy after the headroom refusal
+ok:   field18 test: startJob succeeds
+ok:   field18 test: 24 KiB into a 64 KiB spool still writing
+ok:   field18 test: accounting sees the free space (payload-based)
+ok:   field18 test: true ceiling latches failure
+ok:   field18 test: stopped at/below the headroom
 ok:   startJob opens a writer
 ok:   endJob finalizes a complete job
 ok:   jobId: closed slot reports 0

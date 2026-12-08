@@ -3,6 +3,13 @@
 #include "config.h"
 #include <stdio.h>                      // 2.5.3: snprintf for ramTestFail_
 
+// logf lives in printserver.ino (the ESP build); the host test harness
+// builds PrintQueue.cpp WITHOUT the .ino and needs the prototype. The
+// stub Arduino.h in host_syntax provides the same forward declaration.
+// 2.6.9: PrintQueue::write() now logs the spool-full refusal with the
+// measured numbers, so this prototype moved here from "hope it compiles".
+void logf(const char* fmt, ...);
+
 String PrintQueue::jobPath(uint32_t id, bool finalized) const {
   String p = QUEUE_FILES_PREFIX;
   p += id;
@@ -203,9 +210,42 @@ bool PrintQueue::canStore() {
 // the spool still walked the allocator right into the div-by-zero. The
 // writer now refuses bytes once free space is under WRITE_HEADROOM, well
 // above the crash zone; endJob() discards the truncated job honestly.
+// 2.6.9 (field report 18): "спул переполнен" fired at 6.03 MB into an
+// 8 MB spool with ~2 MB still free (the Windows 5.7 MB PCL job, log
+// line "приято 5.7 МБ" x30 then the refusal). usedBytes() is
+// lfs_fs_size()*block_size - a METADATA-block count that does not map
+// to "bytes of file data on disk", and on a big single .tmp its growth
+// does not track the payload at all. Replace the metadata count with
+// SPLOAT-LEVEL accounting: total - (sum of job FILE lengths + every
+// open writer's bytes). File storage is what the spool actually
+// consumes (a 6 MB .tmp occupies ~6 MB of blocks regardless of how
+// many metadata pairs back it), so the headroom verdict now tracks the
+// real capacity. The LittleFS div-by-zero zone the headroom guards
+// against is a COMPLETELY-full FS - total-minus-files still reaches
+// the floor only when the partition really is out of room.
 size_t PrintQueue::freeBytes() const {
   size_t total = (size_t)LittleFS.totalBytes();
-  size_t used = (size_t)LittleFS.usedBytes();
+  size_t used = 0;
+  bool anyOpenWriter = false;
+  for (int i = 0; i < MAX_CONCURRENT_JOBS; i++) {
+    if (writers[i]) { used += writerBytes[i]; anyOpenWriter = true; }  // in-flight .tmp payload
+    else if (stageBuf_[i]) used += stageLen_[i];  // RAM stage destined for flash
+  }
+  // finalized job files (the small, bounded directory walk). The .tmp
+  // files of OPEN writers are skipped: their payload is already counted
+  // from writerBytes[] above, and f.size() of a flushed-but-open .tmp
+  // would double it (host test field18 caught exactly that: free hit 0
+  // with a single 32-KiB writer on a 64-KiB disk).
+  File dir = LittleFS.open(QUEUE_FILES_PREFIX);
+  if (dir && dir.isDirectory()) {
+    File f;
+    while ((f = dir.openNextFile())) {
+      if (!f.isDirectory() && !(anyOpenWriter && String(f.name()).endsWith(".tmp")))
+        used += (size_t)f.size();
+      f.close();
+    }
+  }
+  dir.close();
   return used > total ? 0 : total - used;
 }
 
@@ -346,6 +386,14 @@ void PrintQueue::write(int clientId, const uint8_t* buf, size_t len) {
       // No writerBytes term here - the cache is ALREADY decremented by
       // every stored byte above, so adding the slot's written count back
       // would double-count and let the writer run past the headroom.
+      // 2.6.9 (field report 18): the refusal now NAMES the numbers the
+      // accounting saw (free-by-walk, total, this writer's bytes) so a
+      // field log tells at a glance whether the floor verdict was real
+      // or the accounting lied - the 2.6.8 field log showed a refusal
+      // at 6.03 MB into an 8 MB spool with no way to see why.
+      logf("[q] спул-флэш полон: свободно %u Б (лимит %u), записано заданием %u Б - запись остановлена\n",
+           (unsigned)freeBytesCache_, (unsigned)WRITE_HEADROOM,
+           (unsigned)writerBytes[clientId]);
       writerFailed_[clientId] = true;
       return;
     }
