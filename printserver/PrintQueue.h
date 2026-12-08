@@ -28,6 +28,10 @@
 #include <LittleFS.h>
 
 #define MAX_CONCURRENT_JOBS 4
+// 2.6.13: PSRAM tail growth granularity (first block size, then doubling).
+// 256 KiB keeps the first realloc away until the job is really big, and
+// the doubling caps a 6 MB job at ~5 reallocations total.
+#define TAIL_GRAN (256 * 1024)
 
 // 2.5.1: per-slot RAM spool size. 8 MB octal PSRAM on the N16R8 target,
 // 4 slots x 1792 KiB = 7 MiB staged concurrently, ~1 MiB left for the
@@ -166,6 +170,9 @@ public:
     stageBuf_[slot] = buf;
     stageCap_ = buf ? cap : 0;
   }
+  // 2.6.13: cap the PSRAM tail's growth for the exhaustion test (0 =
+  // device mode, ceiling = live getFreePsram()).
+  void testCapTail(size_t cap) { tailTestCap_ = cap; }
   // 2.5.3 PSRAM self-test through the heap the core really handed out (the
   // 2.5.2 raw probe read unmapped space and killed the box - see the 2.5.3
   // note in printserver.ino). Writes an address-dependent pattern into
@@ -217,6 +224,23 @@ private:
   size_t   stageCap_ = 0;                   // per-slot stage bytes; 0 = PSRAM off
   bool     ramHealthy_ = true;              // 2.5.3: stages held the pattern
   char     ramTestFail_[56] = {0};          // 2.5.3: slot/off/want/got evidence
+  // ---- 2.6.13 PSRAM TAIL (replaces the 2.6.0 flash spill) ----
+  // A job bigger than the stage keeps its overflow in a PSRAM block that
+  // grows by doubling (min 256 KiB), one per slot, freed at finalize/
+  // discard. The receive path NEVER writes flash; endJob() serializes
+  // [stage][tail] into one sequential file. On the device the block is
+  // expected to live in PSRAM (ps_realloc); host tests install it through
+  // the same tailAlloc() hook with plain realloc so the contract is
+  // pinned without PSRAM.
+  size_t   tailTestCap_ = 0;
+  uint8_t* tailBuf_[MAX_CONCURRENT_JOBS] = {nullptr, nullptr, nullptr, nullptr};
+  size_t   tailLen_[MAX_CONCURRENT_JOBS] = {0, 0, 0, 0};
+  size_t   tailCap_[MAX_CONCURRENT_JOBS] = {0, 0, 0, 0};
+  // grow the tail for one more chunk; returns the (possibly moved) tail
+  // pointer or nullptr when the allocator refused (caller latches the
+  // honest refusal). chunk/len are copied in on success.
+  uint8_t* tailAlloc(uint8_t* cur, size_t len, size_t& cap,
+                     const uint8_t* chunk, size_t chunkLen);
   // 2.6.1 canStore() cache (see the comment there): verdict + stamp.
   bool     canStore_ = true;
   uint32_t canStoreAt_ = 0;

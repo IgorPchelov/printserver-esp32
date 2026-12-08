@@ -728,15 +728,18 @@ int main() {
       uint8_t* stage = (uint8_t*)malloc(64);
       q.testInstallStage(0, stage, 64);
       CHECK(q.startJob(0), "spillfull: startJob opens");
-      // fill flash until the spill writer latches: 512-KiB chunks until
-      // writerFailed/ramRefused flips (host littlefs slice is small).
+      // 2.6.13: the tail is PSRAM now; exhaustion is pinned through the
+      // runtime test hook testCapTail() (a tiny ceiling), not by filling
+      // the host's fake 8 MB - the first growth beyond the cap must latch
+      // ramRefused_, discard honestly, and leave the queue usable.
+      q.testCapTail(128 * 1024);
       std::string chunk(64 * 1024, 'x');
       for (int i = 0; i < 64; i++) {
         q.write(0, (const uint8_t*)chunk.data(), chunk.size());
         if (q.writerFailed(0) || q.ramRefused(0)) break;
       }
       CHECK(q.writerFailed(0) || q.ramRefused(0),
-            "spillfull: capacity exhausted latches a refusal");
+            "spillfull: PSRAM tail exhausted latches a refusal");
       CHECK(!q.endJob(0, false), "spillfull: job NOT finalized");
       CHECK(!q.hasData(), "spillfull: nothing servable from the refusal");
       // queue still healthy after the monster:

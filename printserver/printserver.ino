@@ -2039,10 +2039,10 @@ void handleIpp(WiFiClient c) {
         }
         }
         if (full) logln("[ipp] спул переполнен: задание отброшено (не влезло во флэш)");
-        // 2.6.0: ramRefused now fires only when flash itself refused the
-        // spill (stage filled + flash full/exhausted) - the wording says
-        // the real limit: stage + flash together.
-        if (ramOver) logln("[ipp] задание больше спула (ОЗУ 1792 КБ + флэш 8064 КБ): разбейте документ");
+        // 2.6.13: ramRefused fires when the PSRAM tail cannot grow
+        // further (8 MiB minus stages consumed) - the wording names the
+        // real ceiling: ОЗУ целиком, флэш в приёме больше не участвует.
+        if (ramOver) logln("[ipp] задание больше ОЗУ-спула (стейдж 1792 КБ + PSRAM-хвост): разбейте документ");
         // 2.6.11 (field report 20, user request): both IPP refusals reach
         // the OLED as "переполнение памяти" - the same verdict the raw
         // path now shows, so the operator can split the document and
@@ -2491,7 +2491,7 @@ void loop() {
     // allocator crash. Kill the slot NOW: discard, log, close - the client
     // retries or reports the refusal like an adult instead of re-meeting
     // a rebooted box.
-    if (av > 0 && rawSpooled[i] && queue.writerFailed(i)) {
+    if (av > 0 && rawSpooled[i] && (queue.writerFailed(i) || queue.ramRefused(i))) {
       queue.endJob(i, true);
       logf("[raw] slot %d: спул переполнен (задание %s не влезло) - соединение закрыто, задание отброшено\n",
                     i, fmtBytes((unsigned long)recvBytes).c_str());
@@ -2639,12 +2639,12 @@ void loop() {
         // writerFailed_ for endJob() to discard the truncated job.
         queue.write(i, buf, (size_t)n);
         // 2.5.1: the RAW path must honour the spool refusal exactly like
-        // the IPP path. 2.6.0 note: jobs bigger than the RAM stage now
-        // SPILL to flash (see PrintQueue::write) and only die here when
-        // stage AND flash together are exhausted - the wording says both.
+        // the IPP path. 2.6.13 note: the overflow tail lives in PSRAM, so
+        // this fires only when the PSRAM tail cannot grow any further -
+        // the wording says the RAM ceiling, not flash.
         if (queue.ramRefused(i)) {
           queue.endJob(i, true);
-          logln("[raw] задание больше спула (ОЗУ 1792 КБ + флэш 8064 КБ) - соединение закрыто, задание отброшено");
+          logln("[raw] задание больше ОЗУ-спула (стейдж 1792 КБ + PSRAM-хвост) - соединение закрыто, задание отброшено");
           // 2.6.11: same OLED verdict as the flash refusal - the operator
           // sees WHY the job vanished and can split the document.
           display.setError("переполнение памяти");

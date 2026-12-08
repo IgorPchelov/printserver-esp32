@@ -73,6 +73,10 @@ public:
   // must take the "no PSRAM" branch on the host
   bool   psramFound() { return false; }
   size_t getPsramSize() { return 0; }
+  // 2.6.13 tailAlloc ceiling: a big constant so the host tail grows like
+  // a real 8 MB PSRAM box; the exhaustion test pins refusal via
+  // TAIL_TEST_LIMIT instead (see test_queue.cpp group 13b).
+  size_t getFreePsram() { return 8u * 1024 * 1024; }
   uint32_t getFreeHeap() { return 0; }
 };
 extern EspClass ESP;

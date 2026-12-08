@@ -156,6 +156,12 @@ int PrintQueue::purgeQueue() {
     writerFailed_[i] = false;
     ramRefused_[i] = false;
     stageLen_[i] = 0;               // any staged bytes die with the job
+    // 2.6.13: any PSRAM tail dies with it (a live-receive tail is
+    // impossible here - the panel gates the purge on idle - but a
+    // half-discarded one must not leak its PSRAM).
+    if (tailBuf_[i]) { free(tailBuf_[i]); tailBuf_[i] = nullptr; }
+    tailLen_[i] = 0;
+    tailCap_[i] = 0;
   }
   int before = pending;
   purgeAll();                        // shared walk: removes files, advances nextId
@@ -229,7 +235,7 @@ size_t PrintQueue::freeBytes() const {
   bool anyOpenWriter = false;
   for (int i = 0; i < MAX_CONCURRENT_JOBS; i++) {
     if (writers[i]) { used += writerBytes[i]; anyOpenWriter = true; }  // in-flight .tmp payload
-    else if (stageBuf_[i]) used += stageLen_[i];  // RAM stage destined for flash
+    else if (stageBuf_[i]) used += stageLen_[i] + tailLen_[i];  // 2.6.13: stage + PSRAM tail, both land on flash at finalize
   }
   // finalized job files (the small, bounded directory walk). The .tmp
   // files of OPEN writers are skipped: their payload is already counted
@@ -257,6 +263,12 @@ bool PrintQueue::startJob(int clientId) {
   stageLen_[clientId] = 0;                    // 2.5.0: fresh RAM stage
   writerFailed_[clientId] = false;
   ramRefused_[clientId] = false;
+  // 2.6.13: a leftover tail from an aborted previous job on this slot
+  // must not leak into the new one (endJob frees it, but a caller that
+  // restarts a slot without endJob would have carried the bytes).
+  if (tailBuf_[clientId]) { free(tailBuf_[clientId]); tailBuf_[clientId] = nullptr; }
+  tailLen_[clientId] = 0;
+  tailCap_[clientId] = 0;
   // RAM spool present: NO flash file is opened on the receive path at all -
   // the whole job lands in PSRAM and reaches flash once, at endJob().
   // No stage (PSRAM absent): flash-direct writer, exactly the 2.4.17
@@ -279,6 +291,35 @@ void PrintQueue::markFormat(int clientId, bool pwgRaster) {
   writerIsPwg[clientId] = pwgRaster;   // honored at endJob() via file extension
 }
 
+// 2.6.13: grow (or first-allocate) a job's PSRAM tail for one more chunk.
+// Growth is by doubling from a 256 KiB floor, so the realloc count for a
+// 6 MB job is ~5, not thousands; each realloc on the DEVICE stays inside
+// PSRAM (ps_realloc; the block never lived in flash). Refusal (nullptr)
+// means the PSRAM heap is exhausted - write() turns that into the honest
+// ramRefused_ verdict the IPP/raw callers already answer with.
+// TAIL_GRAN gives the allocator useful slack so a job's final size class
+// matches its tail; host tests reach the refusal path through the
+// testCapTail() runtime knob.
+uint8_t* PrintQueue::tailAlloc(uint8_t* cur, size_t len, size_t& cap,
+                                const uint8_t* chunk, size_t chunkLen) {
+  if (len + chunkLen <= cap) {                  // fits as-is
+    memcpy(cur + len, chunk, chunkLen);
+    return cur;
+  }
+  size_t want = cap ? cap * 2 : TAIL_GRAN;      // 256 KiB floor, doubling
+  while (want < len + chunkLen) want *= 2;
+  // device: refuse growth past the free PSRAM. Tests: testCapTail()
+  // installs a tiny ceiling so the refusal path is pinned on the host
+  // (a knob here beats an #ifdef: one PrintQueue class, no ODR dance).
+  size_t ceiling = tailTestCap_ ? tailTestCap_ : (size_t)ESP.getFreePsram();
+  if (want > ceiling) return nullptr;
+  uint8_t* grown = (uint8_t*)ps_realloc(cur, want);
+  if (!grown) return nullptr;
+  cap = want;
+  memcpy(grown + len, chunk, chunkLen);
+  return grown;
+}
+
 void PrintQueue::write(int clientId, const uint8_t* buf, size_t len) {
   if (clientId < 0 || clientId >= MAX_CONCURRENT_JOBS || !buf || !len) return;
   // ---- 2.5.0 RAM-FIRST RECEIVE ----
@@ -298,46 +339,54 @@ void PrintQueue::write(int clientId, const uint8_t* buf, size_t len) {
   // ("RAM или честный отказ") threw away jobs a stock Windows box sends
   // every day: the user's 4.77 MB PDF became a 4.7 MB PCL stream over
   // raw 9100 and died at 1.83 MB with "задание больше ОЗУ-спула" - the
-  // 8064 KiB spool slice sat EMPTY while the box refused the job. Spill
-  // semantics: the stage keeps filling to stageCap_, then ONE sequential
-  // .tmp writer takes over from the next byte on (the same writer the
-  // flash-direct path uses, with its headroom guards); endJob() appends
-  // the stage tail and renames. The phone/desktop TCP window stays fed
-  // by memcpy for the first 1792 KiB (the stall that killed Android
-  // transfers never happens), and beyond that we trade throughput for
-  // capacity - a ~115 KiB/s flash ceiling beats a refusal. Jobs bigger
-  // than stage + free flash (~7.8 MiB) are still refused honestly
-  // (ramRefused_ when flash is exhausted - the caller answers with the
-  // real reason); a 56 MB Windows raster stream is beyond this box by
-  // design (see README: "почему файлы пухнут").
+  // 8064 KiB spool slice sat EMPTY while the box refused the job.
+  // 2.6.13 (field report 22, THE CRASH OF 2.6.12): the spill target is
+  // now PSRAM, NOT FLASH. The 2.6.0-2.6.12 flash spill was the crash
+  // generator: endJob() re-sequenced [stage][flash tail] by COPYING
+  // through two more scratch files (stage->S, S+tail->tmp2), so a ~6 MB
+  // job transiently needed ~3x its size on flash plus littlefs CTZ
+  // metadata; the accounting (payload-only) never saw the cliff, and at
+  // 5.97 MB the FS hit literal-full inside lfs_alloc's "no more free
+  // space" branch - whose address-print does `(start+next) % block_count`
+  // and, with the esp_littlefs config struct reading back 0, trapped as
+  // IntegerDivideByZero (full backtrace decoded: endJob -> File::write
+  // -> fflush -> lfs_file_write -> lfs_ctz_extend -> lfs_alloc). With
+  // the tail in PSRAM there is NO mid-receive flash write at all, no
+  // re-sequencing dance, no littlefs in the crash path: the job serializes
+  // [stage][tail] straight into ONE sequential file at finalize. PSRAM
+  // budget: 8 MiB total - 4 stages x 1792 KiB - WiFi/BT leftovers; the
+  // tail allocator (tailAlloc() below) refuses honestly when PSRAM is
+  // exhausted, and the IPP/raw callers answer with the real reason.
   if (stageBuf_[clientId]) {
     size_t room = stageCap_ - stageLen_[clientId];
     if (len > room) {
-      // fill the stage up to the brim, then hand the REST to the spill
-      // writer opened below - the bytes already staged stay in RAM.
+      // fill the stage up to the brim, then hand the REST to the PSRAM
+      // tail - the bytes already staged stay in RAM either way.
       if (room) {
         memcpy(stageBuf_[clientId] + stageLen_[clientId], buf, room);
         stageLen_[clientId] += room;
         writerBytes[clientId] += room;
         buf += room; len -= room;
       }
-      // 2.6.0 spill: open the .tmp writer ONCE per job (the earlier
-      // chunks kept everything in RAM, so there is nothing to flush yet).
-      // The headroom guard below is the flash-direct one - if flash is
-      // exhausted mid-spill, writerFailed_ latches exactly like 2.4.17
-      // and endJob() discards honestly instead of finalizing a half page.
-      // (ramRefused_ stays FALSE on a flash-capacity refusal: the IPP
-      // answer then names the flash, not the stage, as the limit.)
-      if (!writers[clientId]) {
-        writers[clientId] = LittleFS.open(jobPath(writerIds[clientId], false), "w");
-        if (!writers[clientId]) { ramRefused_[clientId] = true; return; }
-        freeBytesCheckedAt_ = 0;   // spill just changed the FS state: re-walk
+      // 2.6.13: the tail lives in PSRAM and grows by doubling (256 KiB
+      // granularity). ps_realloc moves/copies inside PSRAM only - flash
+      // is untouched for the whole receive. If PSRAM cannot fit the tail
+      // (genuine exhaustion), ramRefused_ latches and endJob() discards;
+      // the caller answers "больше ОЗУ+флэш спула" honestly. A no-PSRAM
+      // box (stageBuf_ null) never reaches here - it runs flash-direct
+      // below, the 2.4.17 contract.
+      uint8_t* grown = tailAlloc(tailBuf_[clientId], tailLen_[clientId],
+                                 tailCap_[clientId], buf, len);
+      if (!grown) {
+        logf("[q] ОЗУ-хвост переполнен: хвост %u Б (+чанк %u Б) не влез в PSRAM - задание остановлено\n",
+             (unsigned)tailLen_[clientId], (unsigned)len);
+        ramRefused_[clientId] = true;
+        return;
       }
-      // FALL THROUGH to the flash writer below with buf/len = the tail:
-      // the stage is full, the writer is open, the bytes must reach flash
-      // (2.6.1 host-test catch: the early `return` here never sent the
-      // tail, so a spilled job finalized as the stage ALONE - 1024 of
-      // 2560 B in the probe - the "spill" never actually spilled).
+      tailBuf_[clientId] = grown;
+      tailLen_[clientId] += len;
+      writerBytes[clientId] += len;
+      return;                                    // flash untouched mid-transfer
     } else {
       if (len) {
         memcpy(stageBuf_[clientId] + stageLen_[clientId], buf, len);
@@ -439,6 +488,10 @@ bool PrintQueue::endJob(int clientId, bool cancel) {
     if (writers[clientId]) { writers[clientId].close(); writers[clientId] = File(); }
     LittleFS.remove(tmp);
     stageLen_[clientId] = 0;
+    // 2.6.13: a PSRAM-tailed job releases its tail with the discard.
+    if (tailBuf_[clientId]) { free(tailBuf_[clientId]); tailBuf_[clientId] = nullptr; }
+    tailLen_[clientId] = 0;
+    tailCap_[clientId] = 0;
   } else {
     // finalize. RAM-staged job: ONE sequential flash write now - the
     // client has already been answered, erase latency is off the
@@ -446,91 +499,32 @@ bool PrintQueue::endJob(int clientId, bool cancel) {
     // flush failure (flash genuinely full) discards honestly instead of
     // finalizing a half file.
     if (writers[clientId]) {
-      // flash-direct job (no PSRAM), or a SPILLED job (2.6.0): the .tmp
-      // writer already holds the bytes past the stage. A spill job's RAM
-      // part is the FIRST stageLen bytes of the job, the .tmp holds the
-      // REST - so the correct file is [stage][.tmp tail], and the tail is
-      // re-sequenced BELOW (2.6.1: the 2.6.0 append produced
-      // [tail][stage] - a rotated file; log2: a 2 496 739 B Android job
-      // "printed" nothing and died as "[pwg] dropped: bad sync" because
-      // the PWG decoder met the raster's MIDDLE first).
-      bool spilled = stageBuf_[clientId] && stageLen_[clientId];
-      bool ok = true;
-      if (spilled) {
-        // Re-sequence [stage][tail] WITHOUT spare RAM: the stage is FULL at
-        // spill time (spare = 0), so the 2.6.0/2.6.1-attempt-1 plans of
-        // buffering the tail in RAM could never work. Robust plan with the
-        // littlefs surface we have (open/write/rename/remove, no seek):
-        //   1. close the spill writer (its tail bytes become visible);
-        //   2. write the STAGE part to a SECOND temp file S;
-        //   3. rewrite tmp as [S content] then [tmp content] by copying both
-        //      back-to-back through the stage buffer as a 4 KiB window;
-        //   4. rename/remove S. Only flash capacity can fail it - honest
-        //      discard, same contract as 2.5.0.
-        // (2.6.1: probe pinned the bug - endJob finalized stage ALONE.)
-        if (writers[clientId]) { writers[clientId].close(); writers[clientId] = File(); }
-        String stagePath = jobPath(id + 900000, false);      // unique, removed after
-        {
-          File f = LittleFS.open(stagePath, "w");
-          ok = (bool)f;
-          size_t off = 0;
-          while (ok && off < stageLen_[clientId]) {
-            size_t chunk = stageLen_[clientId] - off;
-            if (chunk > 4096) chunk = 4096;
-            size_t w = f.write(stageBuf_[clientId] + off, chunk);
-            if (w != chunk) { ok = false; break; }
-            off += chunk;
-          }
-          f.close();
-        }
-        if (ok) {
-          // copy stage-file + tail-file back into tmp (open "w" TRUNCATES:
-          // the tail's original copy is still needed - read it from the
-          // stage-side? No: truncate after both sources are readable).
-          File srcTail = LittleFS.open(tmp, "r");
-          File srcStage = LittleFS.open(stagePath, "r");
-          File dst = LittleFS.open(stagePath + "2", "w");   // third name, safe
-          ok = (bool)srcTail && (bool)srcStage && (bool)dst;
-          uint8_t win[1024];
-          for (int phase = 0; ok && phase < 2; phase++) {
-            File& src = phase == 0 ? srcStage : srcTail;
-            size_t r;
-            while (ok && (r = src.read(win, sizeof(win))) > 0) {
-              size_t w = dst.write(win, r);
-              if (w != r) { ok = false; break; }
-            }
-          }
-          srcTail.close(); srcStage.close(); dst.close();
-          LittleFS.remove(tmp);
-          if (ok) LittleFS.rename(stagePath + "2", tmp);
-          LittleFS.remove(stagePath);
-          // 2.6.10 (field report 19): the unconditional remove() of
-          // stagePath+"2" fired AFTER the successful rename renamed it
-          // onto tmp - the path no longer exists, and ESP-IDF's vfs_api
-          // logs an E-line ("remove(): /q/900002.tmp2 does not exists")
-          // straight to Serial. It is noise, but it reads like a failure
-          // in the field log. Only remove what the rename did NOT take.
-          if (!ok) LittleFS.remove(stagePath + "2");
-        }
-      }
+      // flash-direct job (no PSRAM): the .tmp writer already holds every
+      // byte. (2.6.13: the SPILLED case no longer exists - spill tails
+      // live in PSRAM and take the branch below.)
       // 2.6.1 fix (host-test catch): close the .tmp writer BEFORE the
       // rename - littlefs (and the host shim verbatim) refuses renaming
       // an OPEN file, so rename-then-close left the job invisible to
       // hasData() (pending=1, no .ok file) - the flash-direct path
-      // regressed. Spilled jobs already closed theirs above.
-      if (writers[clientId]) { writers[clientId].close(); writers[clientId] = File(); }
-      if (ok) {
-        LittleFS.rename(tmp, jobPath(id, true) + (writerIsPwg[clientId] ? "w" : ""));
-        pending++;
-        finalized = true;
-        markJobState(id, 3);   // pending: waiting for the print engine
-      } else {
-        LittleFS.remove(tmp);              // half file: honest discard
-      }
+      // regressed.
+      writers[clientId].close(); writers[clientId] = File();
+      LittleFS.rename(tmp, jobPath(id, true) + (writerIsPwg[clientId] ? "w" : ""));
+      pending++;
+      finalized = true;
+      markJobState(id, 3);   // pending: waiting for the print engine
       stageLen_[clientId] = 0;             // stage free for the next job
-    } else if (stageBuf_[clientId] && stageLen_[clientId]) {
-      // pure RAM job (never spilled): write the whole stage to .tmp in one
-      // sequential pass, then rename - the 2.5.0 contract.
+    } else if (stageBuf_[clientId] && (stageLen_[clientId] || tailBuf_[clientId])) {
+      // RAM job - pure stage (2.5.0) or stage+PSRAM tail (2.6.13): write
+      // the job to .tmp in ONE sequential pass, [stage bytes][tail bytes]
+      // in order, then rename. No re-sequencing scratch files, no second
+      // .tmp, no CTZ metadata churn while the tail grew - the flash sees
+      // exactly one file-sized sequential write and nothing else.
+      // (2.6.1 history: the 2.6.0 flash-spill design had to REORDER
+      // [tail][stage] into [stage][tail] through two scratch copies -
+      // that tripled flash footprint at finalize and is what filled the
+      // FS to literal-full at 5.97 MB and crashed lfs_alloc in the
+      // field. The PSRAM tail is appended AFTER the stage by write()
+      // itself, so the order is already right and no copy exists.)
       File f = LittleFS.open(tmp, "w");
       bool ok = (bool)f;
       size_t off = 0;
@@ -541,11 +535,16 @@ bool PrintQueue::endJob(int clientId, bool cancel) {
         if (w != chunk) { ok = false; break; }
         off += chunk;
       }
+      size_t toff = 0;
+      while (ok && toff < tailLen_[clientId]) {
+        size_t chunk = tailLen_[clientId] - toff;
+        if (chunk > 4096) chunk = 4096;
+        size_t w = f.write(tailBuf_[clientId] + toff, chunk);
+        if (w != chunk) { ok = false; break; }
+        toff += chunk;
+      }
       f.close();
       if (ok) {
-        // 2.4.17 discipline on the flush too: never leave the allocator
-        // the last blocks. The stage bytes are in the file already; the
-        // guard only decides whether it MAY be finalized.
         LittleFS.rename(tmp, jobPath(id, true) + (writerIsPwg[clientId] ? "w" : ""));
         pending++;
         finalized = true;
@@ -555,6 +554,9 @@ bool PrintQueue::endJob(int clientId, bool cancel) {
         LittleFS.remove(tmp);
       }
       stageLen_[clientId] = 0;                 // stage free for the next job
+      if (tailBuf_[clientId]) { free(tailBuf_[clientId]); tailBuf_[clientId] = nullptr; }
+      tailLen_[clientId] = 0;
+      tailCap_[clientId] = 0;
     }
   }
   writerIsPwg[clientId] = false;
@@ -714,11 +716,14 @@ size_t PrintQueue::payloadBytes() const {
   // from a walk of a file that is still growing.
   // 2.5.0: RAM-staged bytes count too (a staged job is payload the flash
   // walk cannot see) - mid-receive the badge number keeps moving in RAM
-  // exactly as it did on the flash-direct path.
+  // exactly as it did on the flash-direct path. 2.6.13: a job with a
+  // stage AND a PSRAM tail sums both (writerBytes[] already counts the
+  // whole job on the flash-direct path, but this branch is the staged
+  // one, so the tail term is added explicitly).
   size_t sum = 0;
   for (int i = 0; i < MAX_CONCURRENT_JOBS; i++) {
     if (writers[i]) sum += writerBytes[i];        // in-flight .tmp writer
-    else if (stageBuf_[i]) sum += stageLen_[i];   // in-flight RAM stage
+    else if (stageBuf_[i]) sum += stageLen_[i] + tailLen_[i];   // RAM stage + PSRAM tail
   }
   if (sum == 0) {
     // fast path: no open writers - only finalized jobs can add payload

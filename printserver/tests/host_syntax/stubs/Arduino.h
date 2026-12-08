@@ -96,6 +96,7 @@ public:
   // the real firmware gates on these before ps_malloc)
   bool psramFound() { return false; }
   size_t getPsramSize() { return 0; }
+  size_t getFreePsram() { return 0; }   // 2.6.13 tailAlloc surface
   // 2.5.1 tech-header surface (logTechHeader): chip identity + heap/flash
   // numbers, all constant on the host - syntax check only
   const char* getChipModel() { return "ESP32-S3"; }
@@ -174,3 +175,5 @@ extern FSClass LittleFS;
 // psramFound() (esp32-hal-psram.h). Syntax-check only; behaviour stubs
 // live in host_littlefs for the queue tests.
 inline bool psramFound() { return false; }
+// 2.6.13: ps_realloc for the syntax-only build (declaration parity).
+inline void* ps_realloc(void* p, size_t n) { return realloc(p, n); }

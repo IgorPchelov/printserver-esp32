@@ -186,7 +186,7 @@ ok:   spill2: byte-exact order over uneven chunks
 ok:   spill2: no .tmp scratch left after finalize
 ok:   spill2: queue drained - no .ok left either
 ok:   spillfull: startJob opens
-ok:   spillfull: capacity exhausted latches a refusal
+ok:   spillfull: PSRAM tail exhausted latches a refusal
 ok:   spillfull: job NOT finalized
 ok:   spillfull: nothing servable from the refusal
 ok:   startJob opens a writer

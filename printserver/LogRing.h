@@ -54,10 +54,22 @@ public:
   void append(const char* s, size_t len) {
     if (!s || len == 0) return;
     if (len > (size_t)N - 1) { s += len - ((size_t)N - 1); len = (size_t)N - 1; } // keep the tail (+\n room)
-    // make room: drop OLDEST bytes until the new line + its '\n' fit
+    // make room: drop OLDEST bytes until the new line + its '\n' fit.
+    // 2.6.13 (field report 22, "иероглиф в первой строке"): eviction is
+    // now WHOLE-LINE. The old byte-wise eviction could cut the ring's
+    // oldest line mid-Cyrillic-character; lineStart() then served that
+    // half-line's TAIL as the first "complete" line, and /log opened with
+    // a stray UTF-8 continuation byte rendered as mojibake (" е нет
+    // (включение питания), загрузка #1" in the field). Dropping through
+    // to the previous '\n' costs at most one line of history and the
+    // reader can never begin mid-word again.
     if (used + len + 1 > (size_t)N) {
       size_t need = used + len + 1 - (size_t)N;  // bytes to evict from the head
       if (need > used) need = used;
+      // extend the eviction to the next '\n' (end of the oldest line)
+      while (need < used &&
+             buf[(head + need) % (size_t)N] != '\n') need++;
+      if (need < used) need++;                   // past the terminator itself
       head = (head + need) % (size_t)N;
       used -= need;
       evicted_ = true;                            // 2.5.3: a line got cut
