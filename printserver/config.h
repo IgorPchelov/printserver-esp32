@@ -19,7 +19,7 @@
 // it, so anyone can tell which build a flashed box is running. Minor for
 // notable features, patch for small tweaks/fixes.
 #define FIRMWARE_NAME    "ESP Print Server"
-#define FIRMWARE_VERSION "2.6.5"
+#define FIRMWARE_VERSION "2.6.6"
 // 2.5.3 (field report 6 + its 2.5.2 serial log): BOTH crashes of the
 // 2.5.x line were bugs of OURS, found by disassembling the shipped ELFs.
 // The board and its PSRAM were never at fault - the "silicon-level PSRAM
@@ -417,7 +417,13 @@
                                     // 2.2.0: web OTA update + endpoint column layout
 
 // ---------------------------------------------------------------- Hostname / names (generic, model-agnostic)
-#define HOST_NAME_PREFIX  "ESPPrint"   // hostname/mDNS prefix; full: ESPPrint-XXXX.local
+// 2.6.6 (field report 15): the hostname IS the mDNS instance name phones
+// display for the box ("ESPPrint-9d68" in the user's list while the TXT
+// ty said "ESP32 WiFi_to_LPT" - TWO different-looking printers for ONE
+// box, and the user reasonably treated them as two devices). The prefix
+// now matches PRINTER_NAME so instance == ty == printer-name everywhere:
+// one box, one name, in every list, on every phone.
+#define HOST_NAME_PREFIX  "ESP32-WiFi-to-LPT"   // hostname/mDNS prefix; full: ESP32-WiFi-to-LPT-XXXX.local
 // ONE printer, ONE name (2.4.6, user decision): the box advertises two
 // PROTOCOLS (_ipp._tcp for Android/CUPS printing and _pdl-datastream._tcp
 // for the raw 9100 socket), but they are two DOORS into the same physical

@@ -1253,6 +1253,31 @@ void handleIpp(WiFiClient c) {
   // [dbg] line, no [ipp] log at all) the probe/POST line tells whether the
   // phone reached the box at all and which path it hit. Empty request lines
   // (the [ipp] blank in the field log) are TCP keepalives from port probes.
+  // 2.6.6 (field report 15, the "иероглифы"): a request line with CONTROL
+  // bytes is NOT text at all - it is a TLS ClientHello (bytes 0x16 0x03
+  // 0x01...): a phone that preferred the (now-removed) _ipps record opens
+  // a TLS connection to port 631 and the handshake lands in our plain-IPP
+  // listener. Logging the raw bytes produced the unreadable garbage lines;
+  // the log now says what it IS (TLS probe) plus a short hex fingerprint,
+  // and the line below treats it as probe junk: close quietly, no answer
+  // (we cannot speak TLS; the phone retries in plain IPP per the _ipp
+  // record it also holds).
+  {
+    bool binary = false;
+    for (unsigned i = 0; i < reqLine.length(); i++) {
+      uint8_t ch = (uint8_t)reqLine[i];
+      if (ch < 0x09 || (ch > 0x0D && ch < 0x20) || ch == 0x7F) { binary = true; break; }
+    }
+    if (binary && reqLine.length() >= 2) {
+      char hex[9];
+      snprintf(hex, sizeof(hex), "%02X%02X%02X",
+               (unsigned)(uint8_t)reqLine[0], (unsigned)(uint8_t)reqLine[1],
+               (unsigned)(uint8_t)reqLine[2]);
+      logln(String("[ipp] бинарный проб (первые байты ") + hex + " - TLS?) - закрыл тихо");
+      c.stop();
+      return;
+    }
+  }
   logln(String("[ipp] ") + (reqLine.length() ? reqLine.substring(0, 60) : "(empty line - port probe)"));
   // 2.6.2 (field report 11, log 7/8): Android ALSO probes the IPP port
   // with a plain GET (and repeats it after every 400 - the "print spooler
@@ -1449,15 +1474,15 @@ void handleIpp(WiFiClient c) {
 
   bool isPwg = docFormat == "image/pwg-raster";
 
-  // 2.6.5 (X8 Pro): HONEST FORMAT GATE. "application/pdf" is in the
-  // advertised document-format-supported (the phone's validator needs
-  // to see it to list the printer), but the box cannot DECODE pdf - a
-  // job that actually arrives in that format must be refused with
-  // client-error-document-format-not-supported (0x040D) so the phone's
-  // spooler re-renders to image/pwg-raster (its default for this box)
-  // instead of the PDF path. Everything else the old code already
-  // accepted (pwg-raster/pcl/octet-stream) keeps flowing; PCL and
-  // octet-stream pass through to the LPT port untouched by design.
+  // 2.6.6 (field report 15): "application/pdf" is NO LONGER ADVERTISED -
+  // hyperOS read the list, chose its PDF pipeline and sent a REAL PDF
+  // Print-Job; our 0x040D refusal was correct IPP but hyperOS has no
+  // re-render fallback (stock Android wprint does, Xiaomi's service does
+  // NOT) - the job just failed. Advertise only what we actually accept;
+  // a phone that wants to print then renders to image/pwg-raster itself
+  // (the default BIPS/wprint behavior on a pwg-only printer). The gate
+  // below stays as a SAFETY NET for a client that sends pdf anyway
+  // (misbehaving third-party spoolers): refuse honestly with 0x040D.
   // 2.6.5: the gate fires HERE - after the attribute walk read the job's
   // document-format, before the spool loop drinks the document. A PDF job
   // releases the slot it took at classification time (above): endJob(discard)
@@ -1551,20 +1576,17 @@ void handleIpp(WiFiClient c) {
       // match against document-format-supported; without image/pwg-raster
       // here, Android shows "принтер не поддерживается".
       attrStrMulti(0x49, "document-format-supported",
-                   {"image/pwg-raster", "application/pdf", "application/vnd.hp-pcl", "application/octet-stream"});
-      // 2.6.5 (field report 14, X8 Pro/hyperOS): "application/pdf" added to
-      // the ADVERTISEMENT (hyperOS' Xiaomi print service validates the
-      // printer by the format list and a PDF-capable-looking printer is
-      // what its picture/PDF flows expect to find). HONESTY NOTE: the box
-      // itself does NOT decode PDF - a job that actually arrives as
-      // application/pdf is REFUSED at Print-Job/Validate-Job time with
-      // 0x040D document-format-not-supported (see the format gate below),
-      // which makes the phone's spooler fall back to its own PWG-raster
-      // renderer (the same path the old phone already uses). Advertising
-      // what the CLIENT renders and rejecting what we cannot run is the
-      // IPP-correct division of labor (RFC 8011: document-format in
-      // Print-Job must match the printer's supported list or the printer
-      // rejects with 0x040D).
+                   {"image/pwg-raster", "application/vnd.hp-pcl", "application/octet-stream"});
+      // 2.6.6 (field report 15): application/pdf REMOVED from the
+      // advertisement - 2.6.5 listed it to please hyperOS' validator, and
+      // hyperOS took the invitation LITERALLY: it sent a real
+      // document-format=application/pdf Print-Job (its native pipeline for
+      // pictures) and treated our correct 0x040D refusal as a hard job
+      // failure (Xiaomi's service, unlike stock Android wprint, has NO
+      // re-render fallback - nothing printed). A pwg-only advertisement is
+      // what stock Android BIPS expects anyway; the phone then renders to
+      // image/pwg-raster itself. The 0x040D gate for an incoming pdf body
+      // stays (safety net for spoolers that ignore the list).
       attrStrMulti(0x44, "ipp-versions-supported", {"1.1", "2.0"});
       // 2.6.5 (X8 Pro): printer-uuid in the attributes too - the Mopria
       // validation path keys a "printer" on a stable UUID across
@@ -1731,6 +1753,7 @@ void handleIpp(WiFiClient c) {
       {
         queue.markFormat(slot, isPwg);
         recvBytes = 0;                  // fresh progress counter (2.4.7)
+        uint32_t spoolStartMs = millis();   // 2.6.6: verdict line time/rate
         // 2.4.15: LENGTH-framed bodies promise their exact size - the OLED
         // "Загрузка А из Б" line gets a real Б. Chunked framing promises
         // nothing (the terminal chunk has not arrived), so it keeps 0 and
@@ -1815,12 +1838,24 @@ void handleIpp(WiFiClient c) {
                     ippResp.substring(statusOff + 2);
         }
         c.print(ippResp);               // verdict to the client NOW
-        logf("[ipp] %s: %u B (job %u)%s\n",
+        // 2.6.6 (field report 15): transfer TIME and RATE in the verdict
+        // line - the previous field logs had to be reconstructed from the
+        // core's millisecond stamps; now every Print-Job verdict says how
+        // long the body took and at what speed (284569 B in 255 s = 1.1
+        // KB/s would have been visible at a glance as a phone-side crawl).
+        {
+          uint32_t tMs = millis() - spoolStartMs;
+          unsigned kb = (unsigned)(spoolBytes / 1024);
+          logf("[ipp] %s: %u B (job %u)%s%s [%lu мс, %u КБ/с]\n",
                       opId == 0x0006 ? "Send-Document" : "Print-Job",
                       (unsigned)spoolBytes, (unsigned)jid,
                       truncated ? " - DENIED (truncated transfer)" :
                       ramOver ? " - DENIED (больше ОЗУ+флэш спула)" :
-                      " - stored");
+                      " - stored",
+                      full ? " - флэш спула переполнен" : "",
+                      (unsigned long)tMs,
+                      tMs > 512 ? kb / (unsigned)(tMs / 1024) : kb);
+        }
         // 2.6.3: the job-state registry says COMPLETED from this instant -
         // the answer above already told the phone job-state 9, and any
         // follow-up Get-Job-Attributes/Get-Jobs poll must agree with it
@@ -2035,28 +2070,21 @@ void setup() {
   // of two same-named entries on the user's phone - see config.h.
   if (MDNS.begin(NetService::hostName().c_str())) {
     MDNS.addService("ipp", "tcp", IPP_PORT);
-    // 2.6.4 (field report 13, log 4 - POCO X8 Pro / hyperOS 3.0): the
-    // Default Print Service browses BOTH _ipp._tcp AND _ipps._tcp (AOSP
-    // BuiltInPrintService.java: two MdnsDiscovery instances, one per
-    // scheme; ipps answers are preferred). A printer that answers on
-    // ipp:// shows in the list, but hyperOS 3.0's aggressive "search
-    // available printers" UI leads with the ipps results and marks
-    // plain-ipp entries "add manually". We do not serve TLS - but the
-    // BIPS ipp:// path is HTTP_ENCRYPTION_IF_REQUESTED (ipphelper.c:
-    // plain http unless the server demands the upgrade), so advertising
-    // _ipps._tcp on the same port with a "tls=off"-honest TXT set makes
-    // the box discoverable on BOTH browse types; a hyperOS client that
-    // insists on the TLS handshake will fail the ipps entry and fall back
-    // to our _ipp entry (both are registered, same box, same UUID) -
-    // the discovery list at least SHOWS the printer instead of nothing.
+    // 2.6.6 (field report 15): the _ipps._tcp ADVERTISEMENT IS REMOVED.
+    // It was added in 2.6.4 to make hyperOS' "search available printers"
+    // list show the box (AOSP browses _ipp AND _ipps, preferring ipps).
+    // What it bought in the field: (a) phones that PREFER ipps open a TLS
+    // connection to port 631 - our plain IPP listener answers nothing
+    // sensible to a ClientHello, and the terminal log filled with binary
+    // "request lines" (the иероглифы in the user's log 15 - the TLS
+    // ClientHello bytes read as text); (b) the phone marks the ipps entry
+    // unreachable after the failed handshake and the list entry flips
+    // "недоступен"/"доступен" - the user watched ESPPrint-9d68 go stale
+    // and another entry appear; (c) X8 Pro finds the printer via _ipp
+    // + printer-uuid JUST FINE (2.6.5 proof: the phone listed and probed
+    // it). One honest _ipp record, one name, one stable entry.
     String uuid    = String("964") + String((uint32_t)ESP.getEfuseMac(), HEX) + "-esp32s3";
     String uuidRaw = String("965") + String((uint32_t)ESP.getEfuseMac(), HEX) + "-esp32s3";
-    MDNS.addService("ipps", "tcp", IPP_PORT);
-    MDNS.addServiceTxt("ipps", "tcp", "rp", "lp");
-    MDNS.addServiceTxt("ipps", "tcp", "UUID", uuid);
-    MDNS.addServiceTxt("ipps", "tcp", "ty", PRINTER_NAME);
-    MDNS.addServiceTxt("ipps", "tcp", "product", "esp32s3-lpt");
-    MDNS.addServiceTxt("ipps", "tcp", "usb_MFG", "ESP");
     // TXT records tuned for Android's printer validator (2.4.4): the
     // discovery flow (PrinterRegistry / LocalPrinterDiscovery in the
     // Android print service) resolves the service and then probes the
