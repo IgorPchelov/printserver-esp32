@@ -2455,7 +2455,14 @@ void loop() {
       logln("[raw] connect refused: no slot free");
       nc.stop();      // all slots busy: refuse the connection
     } else {
-      logln("[raw] connect accepted (JetDirect 9100)");
+      // 2.6.14 (field report 23, "откуда берется задание"): the accept
+      // line names the SENDER'S address. The 2.6.13 field log showed
+      // seven inbound JetDirect connections re-pushing the same ~2.2 MB
+      // job every ~16 s with no client identity, and the user had no
+      // way to answer "who is sending this" - the Windows queue was
+      // empty and the port forward was already down.
+      logf("[raw] connect accepted (JetDirect 9100) от %s\n",
+           nc.remoteIP().toString().c_str());
       rawClients[slot] = nc; rawActive[slot] = true;
       rawSpooled[slot] = false;               // no spool file yet - see below
       rawDead[slot] = false;                  // fresh socket

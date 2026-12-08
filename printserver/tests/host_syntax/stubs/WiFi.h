@@ -9,6 +9,11 @@
 #define WIFI_SCAN_RUNNING (-1)
 #define WIFI_SCAN_FAILED (-2)
 
+class IPAddress {
+public:
+  String toString() const { return String("0.0.0.0"); }
+};
+
 class WiFiClient {
 public:
   operator bool() const { return false; }
@@ -23,12 +28,13 @@ public:
   size_t print(const char*) { return 0; }
   size_t printf(const char*, ...) { return 0; }
   void stop() {}
+  // 2.6.14: the raw-accept log line names the sender - remoteIP surface
+  // (device: WiFiClient::remoteIP(); host: a constant, syntax only).
+  // 2.6.14: the raw-accept log line names the sender - remoteIP surface
+  // (device: WiFiClient::remoteIP(); host: a constant, syntax only).
+  IPAddress remoteIP() const { return IPAddress(); }
 };
 
-class IPAddress {
-public:
-  String toString() const { return String("0.0.0.0"); }
-};
 
 class WiFiServer {
 public:

@@ -820,6 +820,12 @@ int main() {
     }
 
     // -- (b) two slots sharing ONE buffer: the test must fail it --
+    // 2.6.14 note: on the device lazy grabs make this impossible by
+    // construction (each job ps_malloc's its own block), but the sweep
+    // must still catch it - it is the detection mechanism for the exact
+    // failure mode it exists for: two "different" allocations overlapping
+    // (stuck/aliasing PSRAM). The contract "broken memory drops the whole
+    // spool, box still prints flash-direct" stays pinned.
     lfsGlueFormat();
     {
       PrintQueue q;
@@ -837,6 +843,7 @@ int main() {
       spool(q, 0, "STILLPRINTS", false);
       CHECK(drain(q) == "STILLPRINTS",
             "ram-test: flash-direct spool works after a failed test");
+      free(shared);
     }
 
     // -- (c) a stage holding a LIVE job is left alone --

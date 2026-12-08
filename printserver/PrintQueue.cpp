@@ -26,27 +26,47 @@ String PrintQueue::jobPath(uint32_t id, bool finalized) const {
 bool PrintQueue::selfTestRamSpool() {
   ramHealthy_ = true;
   ramTestFail_[0] = 0;
-  // a job is receiving into a stage right now: touching it would corrupt
-  // the transfer. The 2.5.3 call site runs this right after begin(), but
-  // the contract is checked anyway (a host test pins it).
+  if (!ramSpoolAllowed_ || !stageCap_) return true;   // no budget: nothing to test
+  // A job is receiving into a stage right now: touching it would corrupt
+  // the transfer. The call site runs this right after begin(), but the
+  // contract is checked anyway (a host test pins it).
   for (int s = 0; s < MAX_CONCURRENT_JOBS; s++)
     if (stageBuf_[s] && stageLen_[s]) return true;
+  // 2.6.14: WHAT to sweep depends on who owns the memory:
+  //  - an INSTALLED stage (host testInstallStage, or a leftover from a
+  //    caller that grabbed one before the test) is exactly the memory a
+  //    job will use -> pattern IT (the 2.5.3 contract).
+  //  - nothing installed (the device at begin()): stages are lazy now,
+  //    so probe ONE ps_malloc block of stageCap_ - the identical
+  //    allocation startJob() will make - sweep it, free it.
+  // The sweep fills the whole region, then reads it all back: only
+  // fill-all/read-all catches a wide failure (2.5.3 lesson).
+  uint8_t* probe = nullptr;          // device probe (queue-owned)
+  uint8_t* region[MAX_CONCURRENT_JOBS] = {nullptr, nullptr, nullptr, nullptr};
+  bool anyInstalled = false;
+  for (int s = 0; s < MAX_CONCURRENT_JOBS; s++)
+    if (stageBuf_[s]) { region[s] = stageBuf_[s]; anyInstalled = true; }
+  if (!anyInstalled) {
+    probe = (uint8_t*)ps_malloc(stageCap_);
+    if (!probe) return true;   // heap refused the probe: startJob's grab fails too, slots run flash-direct; not a pattern failure
+    region[0] = probe;
+  }
   const uint32_t salt[MAX_CONCURRENT_JOBS] = {0x9E3779B9u, 0x7F4A7C15u, 0x94D049BBu, 0x2545F491u};
   for (int s = 0; s < MAX_CONCURRENT_JOBS; s++) {          // sweep one: fill
-    if (!stageBuf_[s] || stageCap_ == 0) continue;
+    if (!region[s]) continue;
     for (size_t i = 0; i + 4 <= stageCap_; i += 4) {
-      const uint32_t addr = (uint32_t)(uintptr_t)(stageBuf_[s] + i);
+      const uint32_t addr = (uint32_t)(uintptr_t)(region[s] + i);
       const uint32_t v = 0xA5000000u ^ (uint32_t)(i * 2654435761u) ^ salt[s] ^ (addr * 0x21u);
-      memcpy(stageBuf_[s] + i, &v, 4);
+      memcpy(region[s] + i, &v, 4);
     }
   }
   for (int s = 0; s < MAX_CONCURRENT_JOBS && ramHealthy_; s++) {   // sweep two: verify
-    if (!stageBuf_[s] || stageCap_ == 0) continue;
+    if (!region[s]) continue;
     for (size_t i = 0; i + 4 <= stageCap_ && ramHealthy_; i += 4) {
-      const uint32_t addr = (uint32_t)(uintptr_t)(stageBuf_[s] + i);
+      const uint32_t addr = (uint32_t)(uintptr_t)(region[s] + i);
       const uint32_t want = 0xA5000000u ^ (uint32_t)(i * 2654435761u) ^ salt[s] ^ (addr * 0x21u);
       uint32_t got = 0;
-      memcpy(&got, stageBuf_[s] + i, 4);
+      memcpy(&got, region[s] + i, 4);
       if (got != want) {
         snprintf(ramTestFail_, sizeof(ramTestFail_), "slot=%d off=0x%08x want=%08x got=%08x",
                  s, (unsigned)i, (unsigned)want, (unsigned)got);
@@ -54,18 +74,16 @@ bool PrintQueue::selfTestRamSpool() {
       }
     }
   }
+  if (probe) free(probe);
   if (!ramHealthy_) {
-    // drop every stage: this boot must not spool into memory that cannot
-    // hold a pattern. free() only ONCE per distinct pointer (the aliasing
-    // case hands two slots the same buffer), null the pointers after.
-    for (int i = 0; i < MAX_CONCURRENT_JOBS; i++) {
-      bool same = false;
-      for (int j = 0; j < i; j++)
-        if (stageBuf_[j] == stageBuf_[i]) same = true;      // compare against LIVE pointers
-      if (stageBuf_[i] && !same) free(stageBuf_[i]);
-    }
-    for (int i = 0; i < MAX_CONCURRENT_JOBS; i++) { stageBuf_[i] = nullptr; stageLen_[i] = 0; }
+    // This boot must not spool into memory that cannot hold a pattern.
+    // Installed buffers: HOST tests own theirs (the test frees them) -
+    // the queue nulls its pointers so no job can grab them again. The
+    // stage budget dies either way: lazy grabs gate on stageSlots_.
+    for (int i = 0; i < MAX_CONCURRENT_JOBS; i++) stageBuf_[i] = nullptr;
     stageCap_ = 0;
+    stageSlots_ = 0;
+    stageLive_ = 0;
     ramSpoolAllowed_ = false;
   }
   return ramHealthy_;
@@ -103,18 +121,28 @@ void PrintQueue::begin() {
   // verify. Then skip the ladder entirely: psramFound() stays true but
   // the queue runs flash-direct, the 2.4.17-proven path. The tech
   // header and [q] banner name the reason, so this silence is honest.
+  // 2.6.14 (field report 23, THE 2.6.13 CAPACITY REGRESSION): stages are
+  // now LAZY. 2.6.13 allocated all 4 x 1792 KiB at begin() - 7 of the
+  // 8 MiB PSRAM - leaving under 1 MiB for a big job's tail, which then
+  // died at its first 1 MiB growth: every field job stopped at ~2.2 MB
+  // ("ОЗУ-хвост переполнен: хвост 524288 Б (+чанк 2048 Б)"). Now begin()
+  // only sizes the budget (stage count that FITS while leaving room for
+  // a tail) and startJob() grabs a stage for a slot ON DEMAND, freed at
+  // endJob - so one big job owns the whole PSRAM (up to ~7.5 MB), while
+  // four small jobs still get their 4 stages. The uniform-slot contract
+  // of 2.5.0 is retired: slots differ (some have a live stage, some
+  // flash-direct), exactly what the capacity math demands.
   if (psramFound() && ramSpoolAllowed_) {
     const size_t psTotal = (size_t)ESP.getPsramSize();
+    // stage count: leave at least TAIL_GRAN of headroom for the first
+    // tail growth - the 2.6.13 bug was taking ALL whole MiBs for stages.
     int slots = 0;
     while (slots < MAX_CONCURRENT_JOBS &&
-           (size_t)(slots + 1) * SPOOL_RAM_BYTES <= psTotal) {
-      stageBuf_[slots] = (uint8_t*)ps_malloc(SPOOL_RAM_BYTES);
-      if (!stageBuf_[slots]) break;              // heap refused: keep what we have
+           (size_t)(slots + 1) * SPOOL_RAM_BYTES + TAIL_GRAN <= psTotal) {
       slots++;
     }
-    // whole-multiple sanity: stages are uniform (per-slot contract), so a
-    // stage count of 2 means slots 0..1; the rest stay flash-direct.
-    stageCap_ = slots > 0 ? SPOOL_RAM_BYTES : 0;
+    stageSlots_ = slots;              // budget only; nothing malloc'd yet
+    stageCap_ = slots > 0 ? SPOOL_RAM_BYTES : 0;   // per-stage size, as before
   }
 }
 
@@ -156,6 +184,7 @@ int PrintQueue::purgeQueue() {
     writerFailed_[i] = false;
     ramRefused_[i] = false;
     stageLen_[i] = 0;               // any staged bytes die with the job
+    releaseStage(i);                // 2.6.14: lazy stages all back to the pool
     // 2.6.13: any PSRAM tail dies with it (a live-receive tail is
     // impossible here - the panel gates the purge on idle - but a
     // half-discarded one must not leak its PSRAM).
@@ -269,10 +298,20 @@ bool PrintQueue::startJob(int clientId) {
   if (tailBuf_[clientId]) { free(tailBuf_[clientId]); tailBuf_[clientId] = nullptr; }
   tailLen_[clientId] = 0;
   tailCap_[clientId] = 0;
+  // 2.6.14: LAZY stage. The slot grabs a stage NOW (only when a job is
+  // actually starting) out of the stage budget computed at begin(); a
+  // failed grab leaves the slot flash-direct (the 2.4.17 path), and the
+  // stage returns to the pool at endJob. Consequence for capacity: the
+  // PSRAM a small job does not need stays free for another job's tail -
+  // the 2.6.13 regression took all 4 stages up front and starved tails.
+  if (stageCap_ && !stageBuf_[clientId] && stageLive_ < stageSlots_) {
+    stageBuf_[clientId] = (uint8_t*)ps_malloc(stageCap_);
+    if (stageBuf_[clientId]) { stageLive_++; stageOwned_[clientId] = true; }
+  }
   // RAM spool present: NO flash file is opened on the receive path at all -
   // the whole job lands in PSRAM and reaches flash once, at endJob().
-  // No stage (PSRAM absent): flash-direct writer, exactly the 2.4.17
-  // contract (writer open from the first byte, headroom guards live).
+  // No stage (PSRAM absent or pool exhausted): flash-direct writer, exactly
+  // the 2.4.17 contract (writer open from the first byte, guards live).
   if (stageBuf_[clientId]) {
     writers[clientId] = File();
   } else {
@@ -492,6 +531,7 @@ bool PrintQueue::endJob(int clientId, bool cancel) {
     if (tailBuf_[clientId]) { free(tailBuf_[clientId]); tailBuf_[clientId] = nullptr; }
     tailLen_[clientId] = 0;
     tailCap_[clientId] = 0;
+    releaseStage(clientId);      // 2.6.14: lazy stage back to the pool
   } else {
     // finalize. RAM-staged job: ONE sequential flash write now - the
     // client has already been answered, erase latency is off the
@@ -513,6 +553,7 @@ bool PrintQueue::endJob(int clientId, bool cancel) {
       finalized = true;
       markJobState(id, 3);   // pending: waiting for the print engine
       stageLen_[clientId] = 0;             // stage free for the next job
+      releaseStage(clientId);              // 2.6.14: flash-direct slot had no stage; no-op keeps the contract one-liner
     } else if (stageBuf_[clientId] && (stageLen_[clientId] || tailBuf_[clientId])) {
       // RAM job - pure stage (2.5.0) or stage+PSRAM tail (2.6.13): write
       // the job to .tmp in ONE sequential pass, [stage bytes][tail bytes]
@@ -554,6 +595,7 @@ bool PrintQueue::endJob(int clientId, bool cancel) {
         LittleFS.remove(tmp);
       }
       stageLen_[clientId] = 0;                 // stage free for the next job
+      releaseStage(clientId);                  // 2.6.14: lazy stage back to the pool
       if (tailBuf_[clientId]) { free(tailBuf_[clientId]); tailBuf_[clientId] = nullptr; }
       tailLen_[clientId] = 0;
       tailCap_[clientId] = 0;

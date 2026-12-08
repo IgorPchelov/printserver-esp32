@@ -155,20 +155,24 @@ public:
   // the log header print it - "ОЗУ-спул: 1792 КБ x N слота"). With full
   // PSRAM it is MAX_CONCURRENT_JOBS; a starved PSRAM heap can hand out
   // fewer, and the rest of the slots then run flash-direct.
-  int   ramSpoolSlots() const {
-    int n = 0;
-    for (int i = 0; i < MAX_CONCURRENT_JOBS; i++) if (stageBuf_[i]) n++;
-    return n;
-  }
+  // 2.6.14: slots report the BUDGET (how many jobs may hold a stage at
+  // once), not the live count - the banner's "x N слота" describes what
+  // jobs can get, and stages are grabbed lazily now.
+  int   ramSpoolSlots() const { return stageSlots_; }
   // ---- test hook: install a RAM stage as if PSRAM were present ----
   // Host tests cannot ps_malloc real PSRAM; this hands the queue a malloc'd
   // buffer per slot (or nullptr for "no stage on this slot") and the stage
-  // capacity, exactly the state begin() builds on a PSRAM box. The queue
+  // capacity, exactly the state a job's startJob() builds on a PSRAM box
+  // (2.6.14: lazily - begin() allocates nothing, the test sets the budget
+  // and startJob-style installs happen through this hook). The queue
   // never owns these buffers on the host (the test frees them).
   void testInstallStage(int slot, uint8_t* buf, size_t cap) {
     if (slot < 0 || slot >= MAX_CONCURRENT_JOBS) return;
     stageBuf_[slot] = buf;
     stageCap_ = buf ? cap : 0;
+    // host tests OWN this buffer (the test frees it): not queue-owned
+    stageOwned_[slot] = false;
+    if (buf) { stageSlots_ = MAX_CONCURRENT_JOBS; if (!stageLive_) stageLive_++; }   // host: the budget mirrors the install
   }
   // 2.6.13: cap the PSRAM tail's growth for the exhaustion test (0 =
   // device mode, ceiling = live getFreePsram()).
@@ -222,6 +226,26 @@ private:
   uint8_t* stageBuf_[MAX_CONCURRENT_JOBS] = {nullptr, nullptr, nullptr, nullptr};
   size_t   stageLen_[MAX_CONCURRENT_JOBS] = {0, 0, 0, 0};
   size_t   stageCap_ = 0;                   // per-slot stage bytes; 0 = PSRAM off
+  // 2.6.14 lazy stages: budget from begin(), grabbed per job in startJob(),
+  // returned in endJob()/purgeQueue(). stageSlots_ = how many jobs may hold
+  // a stage simultaneously; stageLive_ = how many do right now.
+  int      stageSlots_ = 0;
+  int      stageLive_ = 0;
+  // 2.6.14: who owns a slot's stage buffer. startJob()'s lazy grab owns it
+  // (releaseStage frees it); a testInstallStage() buffer belongs to the
+  // TEST (host tests malloc and free it themselves) and must NOT be
+  // freed by the queue - freeing test-owned memory was the host suite's
+  // "double free or corruption" after 2.6.14 made releaseStage live.
+  bool     stageOwned_[MAX_CONCURRENT_JOBS] = {false, false, false, false};
+  // release a slot's lazy stage back to the PSRAM pool (no-op if none)
+  void     releaseStage(int clientId) {
+    if (clientId < 0 || clientId >= MAX_CONCURRENT_JOBS) return;
+    if (!stageBuf_[clientId]) return;
+    if (stageOwned_[clientId]) free(stageBuf_[clientId]);
+    stageBuf_[clientId] = nullptr;
+    stageOwned_[clientId] = false;
+    if (stageLive_ > 0) stageLive_--;
+  }
   bool     ramHealthy_ = true;              // 2.5.3: stages held the pattern
   char     ramTestFail_[56] = {0};          // 2.5.3: slot/off/want/got evidence
   // ---- 2.6.13 PSRAM TAIL (replaces the 2.6.0 flash spill) ----

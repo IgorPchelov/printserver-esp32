@@ -14,3 +14,8 @@ const void* u8g2_font_6x12_t_cyrillic = 0;
 // every TU that links stub_globals gets the symbol; test_lptstatus.cpp
 // installs its wiring-bench callback into it at static-init time.
 int (*lptDigitalReadHook)(int) = nullptr;
+
+// 2.6.14: logln/logf (NetService.cpp declares the .ino's functions;
+// the linked host binaries never had a definition - the 2.5.4-era suite
+void logln(const String& s) { (void)s; }
+void logf(const char* fmt, ...) { (void)fmt; }
