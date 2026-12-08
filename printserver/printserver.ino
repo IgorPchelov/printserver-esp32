@@ -296,6 +296,11 @@ uint32_t rawLastByte[MAX_RAW_CLIENTS] = {0};
 // 2.4.9: last byte count the [raw] "приято N" announce line was printed at
 // (per slot). Reset when a slot starts spooling - see the first-byte branch.
 uint32_t rawAnnounced[MAX_RAW_CLIENTS] = {0};
+// 2.6.8: partial sniff prefix of a slow-drip raw connection (the 5-byte
+// HTTP/PDF gate needs the first bytes; a peer that trickles 1-2 bytes per
+// pass parks them here until the window is full or the reaper drops it).
+uint8_t rawSniffBuf[MAX_RAW_CLIENTS][5];
+uint8_t rawSniffLen[MAX_RAW_CLIENTS] = {0};
 
 // ---------------- HTTP (status + wifi setup) ----------------
 WiFiServer httpServer(HTTP_PORT);
@@ -531,6 +536,26 @@ PwgToPcl::Sink pwgOutBatch(void*, const uint8_t* buf, size_t len) {
 // a .okw arriving after a .ok used to go to the port raw (garbage pages),
 // and anything after a .okw hit the live decoder ("bad sync"/"bad header")
 // and was dropped. Only a single-job queue ever printed correctly.
+// 2.6.8: EMERGENCY STOP for the /queue-clear button (field report 17:
+// the web reboot was refused with a queue behind a paper-out printer and
+// the user had to press the devboard's EN button). Tears the CURRENT job
+// down: the PWG converter state, the queue's reader/current file, the
+// engine state - mirrors the pwgFailed drop path minus the error texts.
+// The LPT port may finish the byte it already latched (no pause exists
+// on a parallel port); the engine stops FEEDING after it. Callers run in
+// loop() context only (the web handler is serviced from panelPump).
+void engineAbortCurrentJob(const char* why) {
+  if (engState != EngineState::PRINTING) return;   // nothing to stop
+  logf("%s\n", why);
+  if (pwgActive) { pwg.end(); pwgActive = false; }  // flush converter state
+  pwgFailed = false;
+  lastPwgFed = 0;
+  queue.dropCurrent();                 // close reader + remove the file
+  engineJobId = 0;
+  engState = EngineState::IDLE;
+  display.setState(uiFor(engState));
+}
+
 void engineSwitchJob() {
   if (pwgActive) {                 // finish the converted job: raster end +
     pwg.end();                     // form feed flush the last partial page.
@@ -1041,14 +1066,38 @@ void handleHttp(WiFiClient c) {
     // printing jobs are dropped by purgeQueue() (.tmp writers torn down,
     // .ok/.okw files removed, pending recount) and the response names the
     // count so the user sees it worked.
-    if (engState == EngineState::PRINTING || engState == EngineState::RECEIVING) {
+    // 2.6.8 (field report 17, THE TRAP): the refusal made the button
+    // USELESS exactly when the user needed it most - the printer stood
+    // paper-out with jobs behind it, the web reboot was refused too
+    // ("очередь не пуста"), and the only way out was the physical EN
+    // button on the devboard. The panel reboot policy purges every job
+    // anyway; the clear button now acts as the EMERGENCY STOP it reads
+    // as: it stops the current job (drops the in-flight reader/writer,
+    // the engine goes idle) and drops every queued job in one action.
+    // The mid-page LPT truth stays: whatever byte the printer already
+    // latched may finish on the sheet - the engine stops feeding after
+    // it, which is what "stop" means on a parallel-port printer.
+    if (engState == EngineState::RECEIVING) {
+      // a receive in progress owns a spool slot and its .tmp writer:
+      // tearing THAT down mid-POST would answer the phone's Print-Job
+      // with a half-closed TCP stream. The receive is seconds long and
+      // self-bounded - let it land, then clear. Honest refusal text.
       httpSendCode(c, 503, "Service Unavailable", "text/plain; charset=utf-8",
-                   String("Нельзя очищать очередь во время печати/приёма задания."));
+                   String("Идёт приём задания (секунды) - дождитесь окончания и повторите."));
     } else {
       int dropped = queue.purgeQueue();
-      logf("[web] очередь очищена с панели: удалено %d заданий\n", dropped);
+      // 2.6.8: PRINTING is cleared too (emergency stop): tear the engine's
+      // current job down so it does not pick the NEXT queued file after
+      // the purge. engineAbort() stops the feed and resets the decoder;
+      // the LPT port may finish the byte it latched (no pause on LPT).
+      if (engState == EngineState::PRINTING) {
+        engineAbortCurrentJob("[web] очередь очищена с панели: текущее задание остановлено");
+      }
+      logf("[web] очередь очищена с панели: удалено %d заданий%s\n", dropped,
+           engState == EngineState::PRINTING ? " (печать остановлена)" : "");
       httpSend(c, "text/plain; charset=utf-8",
-               String("ОК. Удалено заданий: ") + String(dropped));
+               String("ОК. Удалено заданий: ") + String(dropped) +
+               (engState == EngineState::PRINTING ? " (печать остановлена)" : ""));
     }
   } else if (method == "POST" && path == "/reboot") {
     // 2.4.9 (user request): a "Перезагрузить ESP" button on the panel.
@@ -2289,6 +2338,7 @@ void loop() {
       rawSpooled[slot] = false;               // no spool file yet - see below
       rawDead[slot] = false;                  // fresh socket
       rawLastByte[slot] = millis();
+      rawSniffLen[slot] = 0;                   // 2.6.8: fresh sniff window
     }
   }
   for (int i = 0; i < MAX_RAW_CLIENTS; i++) {
@@ -2347,11 +2397,61 @@ void loop() {
       // "[dbg] приём: байт=484" repeating for 5+ minutes, no FINALIZED
       // line, OLED stuck on "Загрузка данных". Now such a connection ages
       // out honestly: the reaper finalizes the stored job and closes.
+      // 2.6.8 (field report 17, THE GARBAGE-PRINT incident): SNIFF GATE.
+      // A raw connection's first bytes decide whether this is a print
+      // stream at all, BEFORE the spool commits. My own port-forward
+      // probes in the previous session put an HTTP request ("GET /
+      // HTTP/1.1\r\nHost: kolobki...:9100") straight into the spool and
+      // the printer typeset it onto real sheets; a "print to PDF" sender
+      // puts "%PDF-1.x" there the same way. Both die HERE: no .tmp, no
+      // queue entry, no paper. Real print streams (PCL/PJL start with
+      // ESC @PJL..., PWG starts with "RaS") and anything else unknown
+      // still pass through untouched - this stays a dumb print box.
+      // The gate reads AT MOST 5 bytes (a method fits in 5, %PDF in 4):
+      // a legal stream is held by one read; the sniffed prefix is then
+      // written into the spool as the job's first bytes.
       if (!rawSpooled[i]) {
-        // first payload byte: NOW commit the slot to the queue (startJob
-        // opens the .tmp file and the OLED goes to "Загрузка данных").
-        // canStore() / startJob() failing here means flash full: drop the
-        // connection instead of silently swallowing the job.
+        // prepend any prefix parked by an earlier pass (slow drip), then
+        // read up to the 5-byte window total
+        uint8_t sbuf[5];
+        int sl = rawSniffLen[i];
+        if (sl > 5) sl = 5;               // paranoia: bound the park index
+        memcpy(sbuf, rawSniffBuf[i], sl);
+        while (sl < 5 && rawClients[i].available() > 0) {
+          int m = rawClients[i].read(sbuf + sl, 5 - sl);
+          if (m <= 0) break;
+          rawLastByte[i] = millis();          // real bytes: re-arm the reaper
+          sl += m;
+        }
+        if (sl > 0) recvBytes = (uint32_t)sl;  // progress while sniffing
+        if (sl >= 4 && !memcmp(sbuf, "%PDF", 4)) {
+          logln("[raw] PDF-поток отклонён (нет декодера PDF: через IPP телефон рендерит сам, для 9100 нужен PCL-драйвер) - соединение закрыто, ничего не напечатано");
+          rawClients[i].stop();
+          rawActive[i] = false;
+          rawDead[i] = false;
+          continue;
+        }
+        if ((sl >= 5 && (!memcmp(sbuf, "GET /", 5) || !memcmp(sbuf, "POST ", 5) ||
+                        !memcmp(sbuf, "HEAD ", 5) || !memcmp(sbuf, "OPTIO", 5) ||
+                        !memcmp(sbuf, "PUT /", 5) || !memcmp(sbuf, "DELET", 5) ||
+                        !memcmp(sbuf, "CONNE", 5) || !memcmp(sbuf, "TRACE", 5))) ||
+            (sl == 4 && !memcmp(sbuf, "GET ", 4))) {
+          logln("[raw] HTTP-запрос отклонён (порт 9100 - только печать) - соединение закрыто, ничего не напечатано");
+          rawClients[i].stop();
+          rawActive[i] = false;
+          rawDead[i] = false;
+          continue;
+        }
+        if (sl < 5) {
+          // fewer than 5 bytes so far (slow drip / probe fragment): keep
+          // the slot, remember the prefix, retry next loop pass. The
+          // reaper below still bounds the total wait at 30 s.
+          memcpy(rawSniffBuf[i], sbuf, sl);
+          rawSniffLen[i] = (uint8_t)sl;
+          continue;
+        }
+        // 5 bytes that are NOT HTTP/PDF: a real print stream. Commit the
+        // slot and write the prefix as the job's first bytes.
         if (!queue.canStore() || !queue.startJob(i)) {
           logln("[raw] first byte refused: flash full - dropping connection");
           rawClients[i].stop();
@@ -2362,6 +2462,8 @@ void loop() {
         rawAnnounced[i] = 0;    // fresh announce bookkeeping for THIS job
         recvBytes = 0;               // fresh progress counter for THIS job (2.4.7)
         recvTotal = 0;               // 2.4.15: raw 9100 announces no size
+        queue.write(i, sbuf, 5);      // the sniffed prefix is job data
+        recvBytes = 5;
         // RECEIVING only from IDLE. Overwriting PRINTING here would pause the
         // in-flight job, and the later IDLE->PRINTING transition restarts the
         // PWG decoder on a mid-file reader -> "bad sync" -> job dropped.

@@ -19,7 +19,7 @@
 // it, so anyone can tell which build a flashed box is running. Minor for
 // notable features, patch for small tweaks/fixes.
 #define FIRMWARE_NAME    "ESP Print Server"
-#define FIRMWARE_VERSION "2.6.7"
+#define FIRMWARE_VERSION "2.6.8"
 // 2.5.3 (field report 6 + its 2.5.2 serial log): BOTH crashes of the
 // 2.5.x line were bugs of OURS, found by disassembling the shipped ELFs.
 // The board and its PSRAM were never at fault - the "silicon-level PSRAM
