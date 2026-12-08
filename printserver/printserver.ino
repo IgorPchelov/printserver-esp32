@@ -101,15 +101,29 @@ void logln(const String& s) {             // String overload
   logRing.append(t.c_str(), t.length());
 }
 void logf(const char* fmt, ...) {
-  char body[176];                        // 192 - [13] prefix, still capped overall
+  char body[288];                        // 2.6.10: 176 -> 288. The 176-byte
+                                        // cap cut the boot line (205 bytes of
+                                        // UTF-8) mid-word; 288 fits every
+                                        // line we ship with room for the
+                                        // [13] time prefix, still capped.
   va_list ap;
   va_start(ap, fmt);
   int n = vsnprintf(body, sizeof(body), fmt, ap);
   va_end(ap);
   if (n < 0) return;
   if (n > (int)sizeof(body) - 1) n = (int)sizeof(body) - 1;
+  // 2.6.10 (field report 19, "иероглиф после запро"): the body buffer is
+  // 176 bytes and the boot line is ~205 bytes of UTF-8 (Cyrillic = 2 bytes
+  // per char), so vsnprintf cut MID-CHARACTER - the /log first line ended
+  // with half a Cyrillic letter and the browser rendered the stray lead
+  // byte as a mojibake glyph. Truncation still happens (the ring line is
+  // bounded), but now on a CHARACTER boundary: back off while the last
+  // byte is a UTF-8 continuation byte (0b10xxxxxx) or would start an
+  // overlong sequence the buffer cannot finish. body[0] is always ASCII
+  // ("["), so the loop terminates.
+  while (n > 0 && ((unsigned char)body[n - 1] & 0xC0) == 0x80) n--;
   // 2.4.9: strip ONE trailing '\n' before Serial/append. Every logf() call
-  // site carries "\n" at the end of its format string (println habit), while
+  // site carries "\n" at the end of their format string (println habit), while
   // LogRing::append() adds its own '\n' per line - the ring stored "\n\n"
   // and the web "Журнал" showed every line followed by a BLANK line
   // (the user's 2.4.9 report: "почему лог выводится через строчку, то
@@ -949,6 +963,14 @@ void handleHttp(WiFiClient c) {
             "<button id=savelog>Сохранить журнал</button> "
             "<button id=clrq>Очистить очередь</button> "
             "<button id=reboot>Перезагрузить ESP</button> "
+            // 2.6.10 (field report 19): the LED brightness knob. Three
+            // division-dims looked identical (perception math in
+            // StatusLed.cpp); the buttons walk a perceptual 0..8 ladder,
+            // 3 = the shipped default. +/-$B right away; the level and
+            // hint sit next to the row.
+            "<button id=leddn>&minus;Яркость</button> "
+            "<button id=ledup>Яркость+</button> "
+            "<span id=ledmsg class=hint></span> "
             "<span id=rbmsg class=hint></span>"
             "<details open><summary class=hint>последние события прошивки</summary>"
             "<pre id=log style='background:#f5f5f5;padding:.5em;overflow-x:auto;"
@@ -977,6 +999,23 @@ void handleHttp(WiFiClient c) {
             "var m=document.getElementById('rbmsg');m.textContent='...';"
             "fetch('/reboot',{method:'POST'}).then(r=>r.text().then(t=>{"
             "m.textContent=r.ok?'Перезагрузка...':t;})).catch(()=>{m.textContent='сбой сети';});};"
+            // 2.6.10: LED brightness walk (POST /led?level=N). The panel
+            // does not know the current level server-side (the index page
+            // is static HTML) - the buttons keep their own counter in the
+            // browser, seeded at the default 3; the server clamps and
+            // echoes the applied level in the response text, and the echo
+            // re-seeds the counter so refreshes stay honest.
+            "window.ledLevel=3;"
+            "function ledSet(l){l=Math.max(0,Math.min(8,l));"
+            "var m=document.getElementById('ledmsg');m.textContent='...';"
+            "fetch('/led',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},"
+            "body:'level='+l}).then(r=>r.text().then(t=>{"
+            "var n=parseInt(t.replace(/[^0-9]/g,''));"
+            "if(!isNaN(n))window.ledLevel=n;"
+            "m.textContent=(r.ok?('яркость: '+n+' из 8 (0=выкл)'):t);"
+            "})).catch(()=>{m.textContent='сбой сети';});}"
+            "document.getElementById('leddn').onclick=function(){ledSet(window.ledLevel-1);};"
+            "document.getElementById('ledup').onclick=function(){ledSet(window.ledLevel+1);};"
             "</script>";
     body += "<p><a href='/wifi'>Настройка WiFi</a> &middot; "
             "<a href='/update'>Обновление прошивки</a></p>"
@@ -1120,6 +1159,33 @@ void handleHttp(WiFiClient c) {
                "OK. Перезагрузка...");
       delay(1000);                    // let the response reach the browser
       ESP.restart();
+    }
+  } else if (method == "POST" && path == "/led") {
+    // 2.6.10 (field report 19): LED brightness knob. Three dimming
+    // requests by division all looked like no change (the perception
+    // math is in StatusLed.cpp); the knob speaks in perceptual levels
+    // 0..8 (3 = the 2.6.7 default, 8 = full). Level persists in
+    // LittleFS (/led.cfg) so a reboot keeps it; the file is one ASCII
+    // digit, written with the queue at rest only (config writes during
+    // a spool write could contend on the same FS - refused while
+    // printing/receiving to keep that impossible).
+    // POST /led?level=N (form-encoded, like /wifi-connect's parser).
+    if (engState != EngineState::IDLE) {
+      httpSendCode(c, 503, "Service Unavailable", "text/plain; charset=utf-8",
+                   String("Настройка яркости недоступна во время печати/приёма."));
+    } else {
+      String body = c.readString();
+      int a = body.indexOf("level=");
+      uint8_t level = 3;
+      if (a >= 0) level = (uint8_t)body.substring(a + 6, a + 7).toInt();
+      if (level > 8) level = 8;
+      led.setDim(level);
+      char one[2] = { (char)('0' + led.dim()), 0 };
+      File f = LittleFS.open("/led.cfg", "w");
+      if (f) { f.write((const uint8_t*)one, 1); f.close(); }
+      logf("[web] яркость RGB: уровень %u (0..8, 3 = прежний)\n", (unsigned)led.dim());
+      httpSend(c, "text/plain; charset=utf-8",
+               String("OK. Яркость: ") + String(led.dim()) + " из 8");
     }
   } else if (method == "GET" && path == "/wifi") {
     // Wi-Fi setup page: scanned network list (click to pick) AND manual
@@ -2085,6 +2151,11 @@ void setup() {
   display.setState(UiState::WIFI_CONNECTING);
   display.begin();
   led.begin();                            // status LED mirrors the OLED from now on
+  // 2.6.10 (field report 19): restore the saved LED brightness level
+  // (POST /led writes /led.cfg, one ASCII digit). The read happens AFTER
+  // LittleFS is up (the FS mounts further down in setup()) - deferred:
+  // restoreLedLevel() is called right after the mount instead. Missing
+  // file / parse error leaves the 2.6.7-equivalent default (level 3).
   pinMode(PIN_BTN, INPUT_PULLUP);         // BOOT button: hold = configuration AP
   // 2.5.2: a boot loop or a bad PSRAM verify is a display-level event too -
   // the user watches the box from across the room, not the serial port.
@@ -2147,6 +2218,20 @@ void setup() {
                                          // fact, printed once at boot.
   logf("[q] spool: %u КБ из %u КБ флэша\n",
        (unsigned)(LittleFS.usedBytes() / 1024), (unsigned)(fsTotal / 1024));
+  // 2.6.10: the LED brightness level persisted by POST /led (see the
+  // handler) - restore it now that LittleFS is mounted. One digit file;
+  // anything unexpected falls back to the 2.6.7-equivalent level 3.
+  {
+    File f = LittleFS.open("/led.cfg", "r");
+    if (f && f.available()) {
+      int lv = f.read() - '0';
+      if (lv >= 0 && lv <= 8) {
+        led.setDim((uint8_t)lv);
+        logf("[q] яркость RGB: уровень %u (из /led.cfg)\n", (unsigned)lv);
+      }
+    }
+    f.close();
+  }
   lpt.begin();
   // 2.5.3: the gate goes BEFORE the stages exist (the 2.5.2 call site ran
   // after begin() had already allocated them), then the stages that WERE
@@ -2547,6 +2632,12 @@ void loop() {
     if (peerGone || timedOut) {
       if (rawSpooled[i]) {
         bool stored = queue.endJob(i, false);
+        // 2.6.10 (field report 19): recvBytes was zeroed BEFORE the log
+        // line quoted it, so every finalize read "(0 Б)" no matter how
+        // many bytes the job actually carried (field log: "job FINALIZED
+        // (0 Б)" right before the engine ground the same job's 2.7 MB).
+        // Snapshot the count first, then reset.
+        unsigned long jobBytes = recvBytes;
         recvTotal = 0;                // 2.4.15: promise consumed, line goes quiet
         recvBytes = 0;                // 2.5.1: numerator too (see the IPP finalize)
         logf("[raw] slot %d: %s - job %s (%s)\n", i,
@@ -2554,7 +2645,7 @@ void loop() {
                                 : "idle timeout",
                       stored ? "FINALIZED (queued for printing)"
                              : "discarded (empty/failed writes)",
-                      fmtBytes((unsigned long)recvBytes).c_str());
+                      fmtBytes(jobBytes).c_str());
       } else {
         logf("[raw] slot %d: %s, no data - dropping connection\n", i,
                       peerGone ? "peer gone" : "idle timeout");

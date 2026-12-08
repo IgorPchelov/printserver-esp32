@@ -304,6 +304,7 @@ public:
   bool isDirectory() const { return false; }
   String name() const { return ""; }
   size_t size() const { return 0; }
+  size_t available() const { return 0; }   // 2.6.10: /led.cfg level read
   size_t write(const uint8_t*, size_t n) { return n; }
   size_t write(uint8_t) { return 1; }
   int read(uint8_t*, int) { return 0; }

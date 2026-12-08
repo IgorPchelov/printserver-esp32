@@ -499,7 +499,13 @@ bool PrintQueue::endJob(int clientId, bool cancel) {
           LittleFS.remove(tmp);
           if (ok) LittleFS.rename(stagePath + "2", tmp);
           LittleFS.remove(stagePath);
-          LittleFS.remove(stagePath + "2");
+          // 2.6.10 (field report 19): the unconditional remove() of
+          // stagePath+"2" fired AFTER the successful rename renamed it
+          // onto tmp - the path no longer exists, and ESP-IDF's vfs_api
+          // logs an E-line ("remove(): /q/900002.tmp2 does not exists")
+          // straight to Serial. It is noise, but it reads like a failure
+          // in the field log. Only remove what the rename did NOT take.
+          if (!ok) LittleFS.remove(stagePath + "2");
         }
       }
       // 2.6.1 fix (host-test catch): close the .tmp writer BEFORE the

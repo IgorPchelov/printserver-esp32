@@ -76,14 +76,41 @@ void StatusLed::tick() {
   }
 }
 
+void StatusLed::setDim(uint8_t level) {
+  // 2.6.10 (field report 19, "уменьшить яркость - визуально ничего не
+  // изменилось"): the WHY, in numbers. WS2812 PWM is linear but the eye is
+  // not: perceived brightness ~ (pwm/255)^2.2, so the shipped ladder
+  // /3 -> /4 -> /5 -> /6 read as 8.9% -> 4.6% -> 2.9% -> 1.9% perceived -
+  // each cut past /5 lands under the just-noticeable difference for a
+  // dark-adapted eye, and three consecutive dimming requests all LOOKED
+  // like nothing changed. The fix is not another division: level 0..8
+  // maps through a perceptual ladder (see raw()) so every step is a
+  // visible ~1.4x flux change, 3 == the 2.6.7 brightness exactly, and
+  // 8 finally reaches FULL brightness (the old divisions only ever
+  // walked down, never up).
+  if (level > 8) level = 8;
+  dimLevel = level;
+}
+
 void StatusLed::raw(uint8_t r, uint8_t g, uint8_t b) {
-  // Scale down: full 255 is eye-burning on a bare WS2812; ~25% is plenty
-  // visible and keeps the 5 V rail quiet during long prints. 2.4.13: /3
-  // (33%) still read as too bright on the DevKitC-1 diffused RGB - user
-  // request "чуть меньше". 2.4.16 /4. 2.6.7 (field report 16, user
-  // request "ещё меньше"): /5 (~20%) - the steady CONNECTED green still
-  // reads as green at arm's length but no longer glows in a dark room;
-  // blink patterns keep their colour identity at 51-steps.
-  if (PIN_LED_RGB != 255) neopixelWrite(PIN_LED_RGB, r / 5, g / 5, b / 5);
+  // Scale down: full 255 is eye-burning on a bare WS2812. 2.6.10: the
+  // scale is the perceptual ladder described in setDim() - precomputed
+  // PWM values so level 3 == the 2.6.7 brightness EXACTLY (green 255 ->
+  // PWM 51, the old /5), each level step is a visible ~1.4x flux change,
+  // and level 8 is full 255 for a user who wants it BRIGHT (the ladder
+  // finally reaches both ends: the 2.4.13..2.6.7 divisions only ever
+  // walked 8.9% -> 2.9% perceived, all of it "dark-ish", which is why
+  // three dimming requests in a row looked like no change at all).
+  // Ladder PWM (channel value v scales as v*LUT[L]/255):
+  //   L:  0    1   2   3   4   5   6   7    8
+  //  PWM: 0   27  37  51  70  97 134 185  255
+  // perceived (v/255)^2.2: .72% 1.4% 2.9% 5.8% 12% 24% 49% 100%
+  if (PIN_LED_RGB != 255) {
+    static const uint8_t CH[9] = { 0, 27, 37, 51, 70, 97, 134, 185, 255 };
+    uint8_t rr = (uint16_t)r * CH[dimLevel] / 255;
+    uint8_t gg = (uint16_t)g * CH[dimLevel] / 255;
+    uint8_t bb = (uint16_t)b * CH[dimLevel] / 255;
+    neopixelWrite(PIN_LED_RGB, rr, gg, bb);
+  }
   if (PIN_LED_WIFI != 255) digitalWrite(PIN_LED_WIFI, (r | g | b) ? HIGH : LOW);
 }

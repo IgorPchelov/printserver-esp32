@@ -183,6 +183,8 @@ ok:   spill2: startJob opens
 ok:   spill2: endJob finalizes (multi-chunk spill)
 ok:   spill2: servable
 ok:   spill2: byte-exact order over uneven chunks
+ok:   spill2: no .tmp scratch left after finalize
+ok:   spill2: queue drained - no .ok left either
 ok:   spillfull: startJob opens
 host_littlefs/littlefs/lfs.c:689:error: No more free space 0xb
 ok:   spillfull: capacity exhausted latches a refusal

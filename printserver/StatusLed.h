@@ -31,10 +31,20 @@ public:
                                 // printer error): red overrides all states
   void tick();                  // blink patterns; call from loop() and from
                                 // the blocking-connect pumps
+  // 2.6.10 (field report 19): the LED is dimmed in PERCEPTUAL steps.
+  // Division cuts (/3 -> /4 -> /5) collapsed to invisible differences
+  // (see StatusLed.cpp for the math); setDim() takes a level 0..8 where
+  // 3 equals the shipped 2.6.7 brightness EXACTLY, each neighbouring
+  // level is a clearly visible ~1.4x flux change, 1 is a night-dim glow
+  // and 8 is full brightness. 0 hides the LED entirely (the panel shows
+  // the level so un-dimming is possible).
+  void setDim(uint8_t level);   // 0..8 (3 = the 2.6.7 default)
+  uint8_t dim() const { return dimLevel; }
 private:
   UiState mode = UiState::BOOT;
   bool attention = false;
   uint32_t lastBlink = 0;       // when the LED last toggled
   bool blinkOn = false;
+  uint8_t dimLevel = 3;         // the 2.6.7-equivalent brightness
   void raw(uint8_t r, uint8_t g, uint8_t b);  // scale + drive both LEDs
 };

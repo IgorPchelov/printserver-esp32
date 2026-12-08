@@ -683,6 +683,28 @@ int main() {
       CHECK(q.endJob(0, false), "spill2: endJob finalizes (multi-chunk spill)");
       CHECK(q.hasData(), "spill2: servable");
       CHECK(drain(q) == doc, "spill2: byte-exact order over uneven chunks");
+      // 2.6.10 (field report 19): the spill's scratch files must be GONE
+      // after finalize. The field log carried an ESP-IDF vfs_api E-line
+      // ("remove(): /q/900002.tmp2 does not exists") because endJob
+      // removed stagePath+"2" AFTER the rename had already consumed it.
+      // Walk /q and assert only the finalized .ok (and no .tmp/.tmp2
+      // scratch) remains.
+      {
+        File dir = LittleFS.open("/q");
+        int tmpFiles = 0, okFiles = 0;
+        if (dir && dir.isDirectory()) {
+          File f;
+          while ((f = dir.openNextFile())) {
+            String n = f.name();
+            if (n.indexOf(".tmp") >= 0) tmpFiles++;
+            else if (n.indexOf(".ok") >= 0) okFiles++;
+            f.close();
+          }
+        }
+        dir.close();
+        CHECK(tmpFiles == 0, "spill2: no .tmp scratch left after finalize");
+        CHECK(okFiles == 0, "spill2: queue drained - no .ok left either");
+      }
       free(stage);
     }
 
