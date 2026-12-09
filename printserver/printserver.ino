@@ -245,8 +245,10 @@ void logTechHeader() {
   techHeader += "\n";
   techHeader += "режим спула: ";
   if (queue.ramSpoolActive())
+    // 2.6.15: hybrid - RAM-first with an honest overflow note (the
+    // flash tail); the mode line must match what the box really does.
     techHeader += "ОЗУ " + String((queue.ramSpoolBytes() + 1023) / 1024) + " КБ x "
-                + String(queue.ramSpoolSlots()) + " слота, приём без записи на флэш";
+                + String(queue.ramSpoolSlots()) + " слота + перелив хвоста на флэш";
   else
     techHeader += ramSpoolDisabled ?
                 String("флэш напрямую (защита после двух аварий подряд)") :
@@ -2298,7 +2300,8 @@ void setup() {
   // but the [q] prefix groups it with the other queue lines; the slot
   // count now tells how many stages the PSRAM heap actually handed out).
   if (queue.ramSpoolActive())
-    logf("[q] ОЗУ-спул: %u КБ x %d слота (приём без записи на флэш)\n",
+    // 2.6.15: hybrid wording - the flash tail is part of the mode now.
+    logf("[q] ОЗУ-спул: %u КБ x %d слота + перелив хвоста на флэш\n",
          (unsigned)(queue.ramSpoolBytes() / 1024), queue.ramSpoolSlots());
   else
     logln("[q] ОЗУ-спул: НЕТ (PSRAM не найден или отключён) - приём прямо во флэш");

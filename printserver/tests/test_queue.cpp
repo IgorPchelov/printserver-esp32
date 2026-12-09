@@ -728,24 +728,88 @@ int main() {
       uint8_t* stage = (uint8_t*)malloc(64);
       q.testInstallStage(0, stage, 64);
       CHECK(q.startJob(0), "spillfull: startJob opens");
-      // 2.6.13: the tail is PSRAM now; exhaustion is pinned through the
-      // runtime test hook testCapTail() (a tiny ceiling), not by filling
-      // the host's fake 8 MB - the first growth beyond the cap must latch
-      // ramRefused_, discard honestly, and leave the queue usable.
+      // 2.6.15: the HYBRID exhaustion contract. testCapTail(128 KiB)
+      // forces the PSRAM tail to stop early; the overflow then SPILLS
+      // to the flash tail (a .tail file opened at the spill point). The
+      // host disk is 512 KiB with a 64 KiB headroom floor, so about
+      // 448 KiB of flash tail fits - write 2 MB in 64 KiB chunks and the
+      // flash tail must eventually refuse with writerFailed latched
+      // (the same honest floor as the flash-direct writer), the job
+      // discarded, the queue usable, and NO .tail litter left behind.
       q.testCapTail(128 * 1024);
       std::string chunk(64 * 1024, 'x');
-      for (int i = 0; i < 64; i++) {
+      for (int i = 0; i < 32; i++) {
         q.write(0, (const uint8_t*)chunk.data(), chunk.size());
         if (q.writerFailed(0) || q.ramRefused(0)) break;
       }
-      CHECK(q.writerFailed(0) || q.ramRefused(0),
-            "spillfull: PSRAM tail exhausted latches a refusal");
+      CHECK(q.writerFailed(0),
+            "spillfull: flash tail exhausted latches writerFailed");
       CHECK(!q.endJob(0, false), "spillfull: job NOT finalized");
       CHECK(!q.hasData(), "spillfull: nothing servable from the refusal");
+      {
+        File dir = LittleFS.open("/q");
+        int tails = 0;
+        if (dir && dir.isDirectory()) {
+          File f;
+          while ((f = dir.openNextFile())) {
+            if (String(f.name()).endsWith(".tail")) tails++;
+            f.close();
+          }
+        }
+        dir.close();
+        CHECK(tails == 0, "spillfull: the .tail died with the discard");
+      }
       // queue still healthy after the monster:
       spool(q, 0, "after-spillfull", false);
       CHECK(q.hasData() && drain(q) == "after-spillfull",
             "spillfull: queue healthy after the overflow");
+      free(stage);
+    }
+
+    // -- (d2) 2.6.15 HYBRID SPILL: PSRAM tail capped small, overflow
+    // lands in the flash tail, the job finalizes WHOLE and round-trips
+    // byte-exact in order [stage][PSRAM tail][flash tail] - the field
+    // shape of the 12-sheet PDF that 2.6.14 refused outright.
+    {
+      lfsGlueFormat();
+      PrintQueue q;
+      q.begin();
+      uint8_t* stage = (uint8_t*)malloc(1024);
+      q.testInstallStage(0, stage, 1024);
+      CHECK(q.startJob(0), "hybrid: startJob opens");
+      q.testCapTail(2 * 1024);      // PSRAM tail capped at 2 KiB
+      // doc: 64 KiB total - stage 1 KiB + PSRAM tail 2 KiB + flash ~61 KiB
+      std::string doc;
+      doc += "RaS2";
+      for (size_t i = 4; i < 65536; i++) doc += (char)((i * 7 + 3) & 0xFF);
+      for (size_t off = 0; off < doc.size(); off += 977) {  // uneven chunks
+        size_t n = doc.size() - off < 977 ? doc.size() - off : 977;
+        q.write(0, (const uint8_t*)doc.data() + off, n);
+      }
+      CHECK(!q.ramRefused(0), "hybrid: PSRAM overflow did NOT refuse");
+      CHECK(!q.writerFailed(0), "hybrid: flash tail alive (disk has room)");
+      CHECK(q.endJob(0, false), "hybrid: spilled job finalizes WHOLE");
+      CHECK(q.pendingCount() == 1, "hybrid: job pending");
+      CHECK(q.hasData(), "hybrid: servable");
+      std::string out = drain(q);
+      CHECK(out == doc, "hybrid: byte-exact [stage][PSRAM][flash] order");
+      CHECK(out.compare(0, 4, "RaS2") == 0, "hybrid: sync word leads");
+      {
+        File dir = LittleFS.open("/q");
+        int tails = 0, okFiles = 0;
+        if (dir && dir.isDirectory()) {
+          File f;
+          while ((f = dir.openNextFile())) {
+            String n = f.name();
+            if (n.indexOf(".tail") >= 0) tails++;
+            else if (n.indexOf(".ok") >= 0) okFiles++;
+            f.close();
+          }
+        }
+        dir.close();
+        CHECK(tails == 0, "hybrid: .tail consumed by finalize");
+        CHECK(okFiles == 0, "hybrid: queue drained - no .ok left");
+      }
       free(stage);
     }
 

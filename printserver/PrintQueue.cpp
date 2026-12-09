@@ -156,12 +156,13 @@ void PrintQueue::purgeAll() {
     f.close();
     if (!n.startsWith("/") ) n = String(QUEUE_FILES_PREFIX) + n;
     bool pwg = n.endsWith(".okw");
-    if (n.endsWith(".tmp") || n.endsWith(".ok") || pwg) {
+    if (n.endsWith(".tmp") || n.endsWith(".ok") || n.endsWith(".tail") || pwg) {
       // ids still advance past purged files so a fresh spool can never
       // reuse a name that a cached/stale reference (IPP job-uri quoted to
       // a client before the reboot) might still point at.
       // Suffix cut: ".okw"/".tmp" are 4 chars, ".ok" is 3.
-      uint32_t id = (uint32_t) n.substring(n.lastIndexOf('/') + 1,
+      bool isTail = n.endsWith(".tail");
+      uint32_t id = isTail ? 0 : (uint32_t) n.substring(n.lastIndexOf('/') + 1,
                                            n.length() - (pwg || n.endsWith(".tmp") ? 4 : 3)).toInt();
       if (id >= nextId) nextId = id + 1;
       LittleFS.remove(n);
@@ -191,6 +192,12 @@ int PrintQueue::purgeQueue() {
     if (tailBuf_[i]) { free(tailBuf_[i]); tailBuf_[i] = nullptr; }
     tailLen_[i] = 0;
     tailCap_[i] = 0;
+    // 2.6.15: flash tails are closed and removed with the purge; the
+    // shared purgeAll() walk below also removes any .tail that lingered
+    // from an interrupted boot (it purges every non-.ok/.okw file).
+    if (tailFile_[i]) { tailFile_[i].close(); tailFile_[i] = File(); }
+    tailFileBytes_[i] = 0;
+    tailFileSpilledAt_[i] = 0;
   }
   int before = pending;
   purgeAll();                        // shared walk: removes files, advances nextId
@@ -264,8 +271,11 @@ size_t PrintQueue::freeBytes() const {
   bool anyOpenWriter = false;
   for (int i = 0; i < MAX_CONCURRENT_JOBS; i++) {
     if (writers[i]) { used += writerBytes[i]; anyOpenWriter = true; }  // in-flight .tmp payload
-    else if (stageBuf_[i]) used += stageLen_[i] + tailLen_[i];  // 2.6.13: stage + PSRAM tail, both land on flash at finalize
+    else if (stageBuf_[i]) used += stageLen_[i] + tailLen_[i] + tailFileBytes_[i];  // 2.6.13 stage+tail; 2.6.15 flash tail (lands on flash as part of the finalize file)
   }
+  bool anyOpenTail = false;
+  for (int i = 0; i < MAX_CONCURRENT_JOBS; i++)
+    if (tailFile_[i]) anyOpenTail = true;
   // finalized job files (the small, bounded directory walk). The .tmp
   // files of OPEN writers are skipped: their payload is already counted
   // from writerBytes[] above, and f.size() of a flushed-but-open .tmp
@@ -275,7 +285,11 @@ size_t PrintQueue::freeBytes() const {
   if (dir && dir.isDirectory()) {
     File f;
     while ((f = dir.openNextFile())) {
-      if (!f.isDirectory() && !(anyOpenWriter && String(f.name()).endsWith(".tmp")))
+      String n = f.name();
+      // open flash tails are counted from tailFileBytes_ (payload) -
+      // their flushed file length would double-count like a .tmp's
+      if (!f.isDirectory() && !(anyOpenWriter && n.endsWith(".tmp"))
+          && !(anyOpenTail && n.endsWith(".tail")))
         used += (size_t)f.size();
       f.close();
     }
@@ -298,6 +312,13 @@ bool PrintQueue::startJob(int clientId) {
   if (tailBuf_[clientId]) { free(tailBuf_[clientId]); tailBuf_[clientId] = nullptr; }
   tailLen_[clientId] = 0;
   tailCap_[clientId] = 0;
+  // 2.6.15: a leftover flash tail from an aborted job must not leak
+  // either (endJob removes it; this is the belt for a slot restarted
+  // without endJob - the same contract the PSRAM tail has above).
+  if (tailFile_[clientId]) { tailFile_[clientId].close(); tailFile_[clientId] = File(); }
+  LittleFS.remove(jobPath(nextId, false) + String(".tail"));
+  tailFileBytes_[clientId] = 0;
+  tailFileSpilledAt_[clientId] = 0;
   // 2.6.14: LAZY stage. The slot grabs a stage NOW (only when a job is
   // actually starting) out of the stage budget computed at begin(); a
   // failed grab leaves the slot flash-direct (the 2.4.17 path), and the
@@ -417,10 +438,59 @@ void PrintQueue::write(int clientId, const uint8_t* buf, size_t len) {
       uint8_t* grown = tailAlloc(tailBuf_[clientId], tailLen_[clientId],
                                  tailCap_[clientId], buf, len);
       if (!grown) {
-        logf("[q] ОЗУ-хвост переполнен: хвост %u Б (+чанк %u Б) не влез в PSRAM - задание остановлено\n",
-             (unsigned)tailLen_[clientId], (unsigned)len);
-        ramRefused_[clientId] = true;
-        return;
+        // 2.6.15 (field report 24, the 12-sheet PDF): PSRAM said no -
+        // the job now SPILLS to the flash tail instead of dying. The
+        // 8064 KiB spool slice sat empty while the box refused a 6 MB
+        // job that 8 MiB PSRAM could not fit after WiFi's share. The
+        // flash tail is opened HERE (at the spill point), appended to
+        // on every subsequent chunk, and STREAMED back in order at
+        // endJob - no re-sequencing copies (the 2.6.12 crash shape),
+        // no rotated data (the 2.6.0 bug). One honest line names the
+        // transition so a field log reads as a story:
+        if (!tailFile_[clientId]) {
+          if (!tailFileSpilledAt_[clientId]) {
+            tailFileSpilledAt_[clientId] = tailLen_[clientId];
+            logf("[q] ОЗУ-хвост переполнен: хвост %u Б (+чанк %u Б) не влез в PSRAM - перелив на флэш-хвост\n",
+                 (unsigned)tailLen_[clientId], (unsigned)len);
+          }
+          tailFile_[clientId] = LittleFS.open(jobPath(writerIds[clientId], false) + String(".tail"), "w");
+          if (!tailFile_[clientId]) {
+            // flash refused the OPEN (not full yet, but busy/corrupt):
+            // honest refusal, same as flash-direct's open failure
+            logf("[q] флэш-хвост: не могу открыть файл - задание остановлено\n");
+            ramRefused_[clientId] = true;
+            return;
+          }
+          freeBytesCheckedAt_ = 0;   // FS changed: the cache re-walks
+        }
+        // write the chunk into the flash tail through the SAME guarded
+        // accounting as the flash-direct writer (cache, 2x floor,
+        // writerFailed latch) - a full flash refuses honestly here too.
+        {
+          uint32_t now = millis();
+          if ((int32_t)(now - freeBytesCheckedAt_) >= 1000
+              || freeBytesCache_ == (size_t)-1) {
+            freeBytesCache_ = freeBytes();
+            freeBytesCheckedAt_ = now;
+          }
+          if (freeBytesCache_ <= WRITE_HEADROOM * 2) {
+            freeBytesCache_ = freeBytes();
+            freeBytesCheckedAt_ = now;
+          }
+          if (freeBytesCache_ <= WRITE_HEADROOM * 2) {
+            logf("[q] спул-флэш полон: свободно %u Б (лимит %u) - перелив остановлен, задание больше ОЗУ+флэш спула\n",
+                 (unsigned)freeBytesCache_, (unsigned)(WRITE_HEADROOM * 2));
+            writerFailed_[clientId] = true;
+            return;
+          }
+          size_t w = tailFile_[clientId].write(buf, len);
+          if (w < len) { writerFailed_[clientId] = true; return; }
+          writerBytes[clientId] += len;
+          tailFileBytes_[clientId] += len;
+          if (freeBytesCache_ != (size_t)-1) freeBytesCache_ -= len;
+          if (tailFileBytes_[clientId] % (32UL * 1024UL) < len) tailFile_[clientId].flush();
+        }
+        return;   // flash written mid-transfer - BY DESIGN now (the spill)
       }
       tailBuf_[clientId] = grown;
       tailLen_[clientId] += len;
@@ -531,6 +601,14 @@ bool PrintQueue::endJob(int clientId, bool cancel) {
     if (tailBuf_[clientId]) { free(tailBuf_[clientId]); tailBuf_[clientId] = nullptr; }
     tailLen_[clientId] = 0;
     tailCap_[clientId] = 0;
+    // 2.6.15: the flash tail dies with the discard (close BEFORE remove -
+    // littlefs refuses removing an open file).
+    if (tailFile_[clientId]) {
+      tailFile_[clientId].close(); tailFile_[clientId] = File();
+      LittleFS.remove(jobPath(id, false) + String(".tail"));
+    }
+    tailFileBytes_[clientId] = 0;
+    tailFileSpilledAt_[clientId] = 0;
     releaseStage(clientId);      // 2.6.14: lazy stage back to the pool
   } else {
     // finalize. RAM-staged job: ONE sequential flash write now - the
@@ -584,6 +662,24 @@ bool PrintQueue::endJob(int clientId, bool cancel) {
         if (w != chunk) { ok = false; break; }
         toff += chunk;
       }
+      // 2.6.15: close the flash tail BEFORE streaming it back (an open
+      // file reads fine, but the .tail must be removable afterwards and
+      // a close is required anyway); then append its bytes AFTER the
+      // PSRAM tail - one .tmp, one order [stage][PSRAM][flash], still
+      // a single sequential finalize write from the flash's viewpoint.
+      if (ok && tailFile_[clientId]) {
+        tailFile_[clientId].close();
+        File tf = LittleFS.open(jobPath(id, false) + String(".tail"), "r");
+        if (!tf) ok = false;
+        uint8_t window[512];
+        while (ok && tf.available() > 0) {
+          size_t n = tf.read(window, sizeof(window));
+          if (!n) break;
+          size_t w = f.write(window, n);
+          if (w != n) { ok = false; break; }
+        }
+        tf.close();
+      }
       f.close();
       if (ok) {
         LittleFS.rename(tmp, jobPath(id, true) + (writerIsPwg[clientId] ? "w" : ""));
@@ -599,6 +695,12 @@ bool PrintQueue::endJob(int clientId, bool cancel) {
       if (tailBuf_[clientId]) { free(tailBuf_[clientId]); tailBuf_[clientId] = nullptr; }
       tailLen_[clientId] = 0;
       tailCap_[clientId] = 0;
+      // 2.6.15: the .tail is consumed either way (finalize streamed it,
+      // discard drops it); the File handle is already closed above.
+      LittleFS.remove(jobPath(id, false) + String(".tail"));
+      tailFile_[clientId] = File();
+      tailFileBytes_[clientId] = 0;
+      tailFileSpilledAt_[clientId] = 0;
     }
   }
   writerIsPwg[clientId] = false;
@@ -629,7 +731,7 @@ uint32_t PrintQueue::jobId(int clientId) const {
   // 2.5.0: a RAM-staged job has no open flash writer - the id is live
   // while the slot holds the job (stage bytes or open writer).
   if (clientId < 0 || clientId >= MAX_CONCURRENT_JOBS) return 0;
-  if (stageBuf_[clientId] && !writers[clientId]) return writerIds[clientId];  // RAM receiving
+  if (stageBuf_[clientId] && !writers[clientId]) return writerIds[clientId];  // RAM receiving (incl. spilled)
   if (writers[clientId]) return writerIds[clientId];
   return 0;
 }

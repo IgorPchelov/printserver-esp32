@@ -186,12 +186,23 @@ ok:   spill2: byte-exact order over uneven chunks
 ok:   spill2: no .tmp scratch left after finalize
 ok:   spill2: queue drained - no .ok left either
 ok:   spillfull: startJob opens
-ok:   spillfull: PSRAM tail exhausted latches a refusal
+ok:   spillfull: flash tail exhausted latches writerFailed
 ok:   spillfull: job NOT finalized
 ok:   spillfull: nothing servable from the refusal
+ok:   spillfull: the .tail died with the discard
 ok:   startJob opens a writer
 ok:   endJob finalizes a complete job
 ok:   spillfull: queue healthy after the overflow
+ok:   hybrid: startJob opens
+ok:   hybrid: PSRAM overflow did NOT refuse
+ok:   hybrid: flash tail alive (disk has room)
+ok:   hybrid: spilled job finalizes WHOLE
+ok:   hybrid: job pending
+ok:   hybrid: servable
+ok:   hybrid: byte-exact [stage][PSRAM][flash] order
+ok:   hybrid: sync word leads
+ok:   hybrid: .tail consumed by finalize
+ok:   hybrid: queue drained - no .ok left
 ok:   ram-cancel: startJob opens
 ok:   ram-cancel: cancelled job not finalized
 ok:   ram-cancel: pending 0

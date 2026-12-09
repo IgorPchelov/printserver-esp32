@@ -260,6 +260,20 @@ private:
   uint8_t* tailBuf_[MAX_CONCURRENT_JOBS] = {nullptr, nullptr, nullptr, nullptr};
   size_t   tailLen_[MAX_CONCURRENT_JOBS] = {0, 0, 0, 0};
   size_t   tailCap_[MAX_CONCURRENT_JOBS] = {0, 0, 0, 0};
+  // ---- 2.6.15 FLASH TAIL (the hybrid's last resort) ----
+  // When the PSRAM tail cannot grow any more, the overflow lands in a
+  // flash .tail file OPENED AT THE SPILL POINT and appended to since -
+  // never re-sequenced, never copied at finalize. endJob() writes ONE
+  // sequential .tmp in order [stage][PSRAM tail][flash tail] by
+  // streaming the flash tail back through a 4 KiB window - the same
+  // single-finalize-file contract 2.6.13 introduced, so the 2.6.12
+  // crash shape (three simultaneous copies) cannot return. Free space
+  // is guarded by the SAME accounting cache + 2x WRITE_HEADROOM floor
+  // as the flash-direct writer; a full flash refuses the chunk and
+  // latches writerFailed_ exactly like flash-direct.
+  File     tailFile_[MAX_CONCURRENT_JOBS] = {};   // open flash tail, or closed
+  size_t   tailFileBytes_[MAX_CONCURRENT_JOBS] = {0, 0, 0, 0};   // bytes in it
+  size_t   tailFileSpilledAt_[MAX_CONCURRENT_JOBS] = {0, 0, 0, 0};  // PSRAM-tail bytes when the spill began (log + capacity math)
   // grow the tail for one more chunk; returns the (possibly moved) tail
   // pointer or nullptr when the allocator refused (caller latches the
   // honest refusal). chunk/len are copied in on success.
