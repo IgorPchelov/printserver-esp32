@@ -423,7 +423,27 @@ private:
   //    CUPS_CSPACE_K (DeviceGray, no /Decode array -> 0=black, 1=white).
   //  - hdrBpc == 8 (sgray_8): one gray byte per pixel, threshold at 128.
   //  - hdrBpc == 24 (srgb_8): 3 bytes/pixel, luma (BT.601), threshold 128.
+  // 2.6.17 (field report 26): 8-bit inputs are DITHERED (Bayer 4x4), no
+  // longer hard-thresholded. The phone PDF printed "very contrasty - solid
+  // black shapes, no photo detail"; the hard g<128 cut IS that look: every
+  // gray 128..254 became white and every 0..127 black, so a photo collapsed
+  // to 2 levels. Ordered dithering keeps the tonal range: a pixel of gray g
+  // prints a dot when g < BAYER[y%4][x%4] (matrix 0..240); 0 stays solid
+  // black, 255 stays white, mid-gray prints half the pixels in a fixed
+  // spatial pattern (300 dpi paper dots at ~50% coverage read as gray to
+  // the eye). Same path for sgray_8 and srgb_8 (luma first). black_1 stays
+  // verbatim: the client already made the halftone decision there,
+  // 1 bit in = 1 bit out.
   void finishLine() {
+    // 2.6.17: the 4x4 Bayer matrix as a function-local table - gcc 8
+    // (xtensa) wants an out-of-line definition for a static member array;
+    // a local static const has internal linkage and optimizes the same.
+    static const uint8_t BAYER4[4][4] = {
+      {   8, 136,  40, 168 },
+      {  200,  72, 232, 104 },
+      {  56, 184,  24, 152 },
+      {  248, 120, 216,  88 },
+    };
     // 2.4.17 polarity (see genRowTransfer): the PCL row buffer now holds
     // the PCL bit convention - bit SET (1) = print dot (black), bit CLEAR
     // (0) = paper white. genRowTransfer() emits it verbatim (no final
@@ -448,7 +468,10 @@ private:
                 ? (uint8_t)((lineBuf[o] * 30 + lineBuf[o+1] * 59 + lineBuf[o+2] * 11) / 100)
                 : 0xFF;
         }
-        if (g < 128) pclRow[x >> 3] |= (0x80 >> (x & 7));       // dark -> dot
+        // 2.6.17: dithered compare against the Bayer cell, not the flat 128.
+        // Matrix values 8..248 center the gray ramp (g=8 black everywhere
+        // except the single darkest cell, g=248 only in the darkest cell).
+        if (g < BAYER4[inRow & 3][x & 3]) pclRow[x >> 3] |= (0x80 >> (x & 7));
       }
     }
     pendCmdLen = (uint8_t)snprintf(pendCmd, sizeof(pendCmd), "\x1b*b%uW", (unsigned)outBytes);

@@ -164,6 +164,7 @@ public:
   bool format() { return true; }   // 2.5.4: the staged LittleFS mount probe
   bool mkdir(const char*) { return true; }
   bool remove(const String&) { return true; }
+  bool exists(const String&) { return false; }   // 2.6.17: guarded removes
   bool rename(const String&, const String&) { return true; }
   File open(const String&, const char* = "r") { return File(); }
   size_t totalBytes() const { return 16 * 1024 * 1024; }

@@ -316,7 +316,14 @@ bool PrintQueue::startJob(int clientId) {
   // either (endJob removes it; this is the belt for a slot restarted
   // without endJob - the same contract the PSRAM tail has above).
   if (tailFile_[clientId]) { tailFile_[clientId].close(); tailFile_[clientId] = File(); }
-  LittleFS.remove(jobPath(nextId, false) + String(".tail"));
+  // 2.6.17: exists() first. remove() on a file that is not there makes
+  // ESP-IDF's VFS print "[E][vfs_api.cpp] remove(): ... does not exists" -
+  // harmless, but it looked alarming in every field log since 2.6.15
+  // ("странные надписи remove(): /q/1.tmp.tail", report 26).
+  {
+    String tailPath = jobPath(nextId, false) + String(".tail");
+    if (LittleFS.exists(tailPath)) LittleFS.remove(tailPath);
+  }
   tailFileBytes_[clientId] = 0;
   tailFileSpilledAt_[clientId] = 0;
   // 2.6.14: LAZY stage. The slot grabs a stage NOW (only when a job is
@@ -697,7 +704,12 @@ bool PrintQueue::endJob(int clientId, bool cancel) {
       tailCap_[clientId] = 0;
       // 2.6.15: the .tail is consumed either way (finalize streamed it,
       // discard drops it); the File handle is already closed above.
-      LittleFS.remove(jobPath(id, false) + String(".tail"));
+      // 2.6.17: exists() first - a job that never spilled has no .tail,
+      // and remove() on it was the [E] vfs_api noise (report 26).
+      {
+        String tailPath = jobPath(id, false) + String(".tail");
+        if (LittleFS.exists(tailPath)) LittleFS.remove(tailPath);
+      }
       tailFile_[clientId] = File();
       tailFileBytes_[clientId] = 0;
       tailFileSpilledAt_[clientId] = 0;
@@ -868,6 +880,11 @@ size_t PrintQueue::payloadBytes() const {
   for (int i = 0; i < MAX_CONCURRENT_JOBS; i++) {
     if (writers[i]) sum += writerBytes[i];        // in-flight .tmp writer
     else if (stageBuf_[i]) sum += stageLen_[i] + tailLen_[i];   // RAM stage + PSRAM tail
+    // 2.6.17: the FLASH tail is spooled payload too. Report 24's log froze
+    // "спул=6029290 Б" for six seconds while 2.1 MB kept pouring into the
+    // flash tail - the counter lied by exactly tailFileBytes_. Badge and
+    // [dbg] now track the whole job wherever its bytes live.
+    if (tailFileBytes_[i]) sum += tailFileBytes_[i];
   }
   if (sum == 0) {
     // fast path: no open writers - only finalized jobs can add payload

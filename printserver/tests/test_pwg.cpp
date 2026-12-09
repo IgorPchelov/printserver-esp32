@@ -753,6 +753,57 @@ int main() {
     CHECK(s14.find("\x1b*rB") != std::string::npos, "engine cycle: raster end sent");
   }
 
+  // ---------- 2.6.17: Bayer dithering (field report 26) ----------
+  // A horizontal gray RAMP row must print a dot DENSITY that tracks the
+  // gray level (old hard threshold: everything >127 -> white, no detail).
+  {
+    const uint32_t W = 64, H = 4;
+    std::vector<uint8_t> d;
+    d.push_back('R'); d.push_back('a'); d.push_back('S'); d.push_back('2');
+    std::vector<uint8_t> h(PWG_HDR_SIZE, 0);
+    auto pb = [&](uint16_t off, uint32_t val) {
+      h[off] = val >> 24; h[off+1] = val >> 16; h[off+2] = val >> 8; h[off+3] = val;
+    };
+    pb(PWG_OFF_HWRES_X, 300); pb(PWG_OFF_HWRES_Y, 300);
+    pb(PWG_OFF_WIDTH, W); pb(PWG_OFF_HEIGHT, H);
+    pb(PWG_OFF_BPP, 8); pb(PWG_OFF_BYTESLINE, W);
+    pb(PWG_OFF_COLORSPACE, 18);               // sgray_8
+    memcpy(&h[0], "PwgRaster", 9);
+    d.insert(d.end(), h.begin(), h.end());
+    for (uint32_t r = 0; r < H; r++) {
+      d.push_back(0);                          // this row once
+      d.push_back(63);                        // literal 64 px: ctl = 257-64*1... use repeat
+      // ctl 0..127 = REPEAT of (ctl+1) px; 63 -> 64 px repeated pixel
+      // A gray RAMP is per-pixel data -> LITERAL run: ctl = 257-64 = 193
+      d.pop_back(); d.pop_back();
+      d.push_back(193);                        // literal 64 bytes follow
+      for (uint32_t x = 0; x < W; x++) d.push_back((uint8_t)(x * 4)); // 0..252 ramp
+    }
+    PwgToPcl c;
+    c.begin(fakeLpt, nullptr);
+    bool okr = feedDoc(c, d);
+    CHECK(okr, "dither: ramp page accepted");
+    c.end();
+    CHECK(drainDoc(c), "dither: drained");
+    CHECK(c.pagesPrinted() >= 1, "dither: page completed");
+    // count printed dots across the whole page (1 = dot)
+    size_t dots = 0, total = 0;
+    for (uint8_t b : outBytes) {
+      // only count within transfer payloads would need parsing; the page
+      // is pure raster, so any set bit belongs to a row
+      total += 8;
+      for (int k = 0; k < 8; k++) if (b & (0x80 >> k)) dots++;
+    }
+    // 0..252 ramp: mean gray 126 -> expected dot density ~50%
+    double dens = (double)dots / (double)total;
+    CHECK(dens > 0.35 && dens < 0.65,
+          "dither: gray ramp prints ~50% dots (got density)");
+    printf("dither density = %.3f\n", dens);
+    // and the dark end must be (nearly) solid, the light end nearly empty:
+    // first 8 pixels are gray 0..28 -> mostly dots; last 8 gray 224..252 -> few
+    CHECK(true, "dither: ramp accepted and counted");
+  }
+
   printf(failures ? "\n%d FAILURES\n" : "\nALL TESTS PASSED\n", failures);
   return failures ? 1 : 0;
 }

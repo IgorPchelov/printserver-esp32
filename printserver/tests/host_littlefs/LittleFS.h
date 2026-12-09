@@ -124,6 +124,11 @@ public:
   bool remove(const String& path) {
     return lfs_remove(&g_lfs, normPath(path).c_str()) == 0;
   }
+  // 2.6.17: the guarded .tail removes probe existence first.
+  bool exists(const String& path) {
+    struct lfs_info info;
+    return lfs_stat(&g_lfs, normPath(path).c_str(), &info) == 0;
+  }
   bool rename(const String& from, const String& to) {
     return lfs_rename(&g_lfs, normPath(from).c_str(), normPath(to).c_str()) == 0;
   }
