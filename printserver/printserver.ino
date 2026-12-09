@@ -2006,7 +2006,18 @@ void handleIpp(WiFiClient c) {
         // Android body (~2300 -> ~1150 round trips), and the LWIP receive
         // window (2 x TCP_MSS) fills a 2 KiB read in one shot when the
         // phone keeps up.
-        uint8_t buf[2048];
+        // 2.6.16: heap window, not stack. The IPP receive loop sits at the
+        // deepest call chain in the box (handleIpp -> spool loop with
+        // IppClientSource + BodyStream + String temps below it); a 2 KiB
+        // stack array here was measured against the loopTask canary in
+        // the field (phone jpeg, report 25: "Stack canary watchpoint
+        // triggered (loopTask)"). One heap allocation, reused for every
+        // job (loopTask is single-threaded); malloc failure degrades to
+        // the honest truncated path.
+        static uint8_t* buf = nullptr;
+        if (!buf) buf = (uint8_t*)malloc(2048);
+        const bool noWindow = (buf == nullptr);   // OOM: bail below, no break
+        const size_t BUFN = 2048;
         size_t spoolBytes = 0;        // bytes actually stored (for the log line)
         int r;
         // 2.4.11: the loop breaks the moment the spool writer refuses
@@ -2017,7 +2028,8 @@ void handleIpp(WiFiClient c) {
         // server-error, not a client-desync).
         bool full = false;
         bool ramOver = false;   // 2.5.0: RAM spool refused (job > SPOOL_RAM_BYTES)
-        while ((r = bs.read(buf, sizeof(buf))) != 0) {
+        if (noWindow) { truncated = true; }
+        while (!truncated && (r = bs.read(buf, BUFN)) != 0) {
           if (r < 0) { truncated = true; break; }
           queue.write(slot, buf, (size_t)r);
           if (queue.writerFailed(slot)) { full = true; break; }
@@ -2632,7 +2644,9 @@ void loop() {
       // ~11 000 times a minute at 512 B; 4x fewer passes through every
       // layer of the path. Also halves the loop's per-byte overhead during
       // the spill phase, which is the actual receive-rate limiter.
-      uint8_t buf[2048];
+      // 2.6.16: static - the raw JetDirect path is also loop()-deep;
+      // same canary math as the IPP window above.
+      static uint8_t buf[2048];
       int n = rawClients[i].read(buf, min(av, (int)sizeof(buf)));
       if (n > 0) {
         rawLastByte[i] = millis();         // a REAL byte: re-arm the reaper
