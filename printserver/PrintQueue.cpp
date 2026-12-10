@@ -372,18 +372,17 @@ bool PrintQueue::startJob(int clientId) {
   // ESP-IDF's VFS print "[E][vfs_api.cpp] remove(): ... does not exists" -
   // harmless, but it looked alarming in every field log since 2.6.15
   // ("странные надписи remove(): /q/1.tmp.tail", report 26).
-  {
-    // 2.6.20: remove leftovers by the PREVIOUS slot's bookkeeping where
-    // possible; the .tail/.okt of THIS id may linger only after a crash
-    // (boot purge removed them), and a remove() miss on a missing file
-    // prints one VFS line - acceptable for a crash-recovery path, and
-    // still guarded by exists() HERE (startJob runs once per job, not
-    // per chunk: the noise the field log showed was per-accept).
-    String tailPath = jobPath(nextId, false) + String(".tail");
-    if (LittleFS.exists(tailPath)) LittleFS.remove(tailPath);
-    String oktPath = String(QUEUE_FILES_PREFIX) + nextId + String(".okt");
-    if (LittleFS.exists(oktPath)) LittleFS.remove(oktPath);
-  }
+  // 2.6.21 (field report 29, the 2.6.20 no-print log): exists() is WORSE
+  // than the remove() it guards. The core's exists() OPENS the file, so a
+  // missing .tail/.okt prints TWO VFS error lines on EVERY accept
+  // ("[E][vfs_api.cpp] open(): /littlefs/q/1.tmp.tail does not exist" +
+  // the same for 1.okt - 16 ms of open/close in the accept path). The
+  // boot purge guarantees /q is empty of other ids; a leftover of THIS
+  // fresh id cannot exist without a crash, and a crash re-boots through
+  // the same purge. Remove unconditionally: a miss prints one line in
+  // a crash-recovery corner case, never in the accept path.
+  LittleFS.remove(jobPath(nextId, false) + String(".tail"));
+  LittleFS.remove(String(QUEUE_FILES_PREFIX) + nextId + String(".okt"));
   tailFileBytes_[clientId] = 0;
   tailFileSpilledAt_[clientId] = 0;
   // 2.6.14: LAZY stage. The slot grabs a stage NOW (only when a job is
@@ -992,6 +991,11 @@ bool PrintQueue::openNext() {
     }
   }
   {
+    // 2.6.21: the walk records .okt ids too (the hybrid tails of flash-
+    // head jobs) - openNext then matches bestId against the LIST, not
+    // an open() probe (a probe on a missing file prints a VFS error
+    // line on every pickup: the 2.6.20 field log's noise).
+    oktScanCount_ = 0;
     File dir = LittleFS.open(QUEUE_FILES_PREFIX);
     if (dir && dir.isDirectory()) {
       File f;
@@ -999,6 +1003,12 @@ bool PrintQueue::openNext() {
         String n = f.name();
         f.close();
         if (!n.startsWith("/")) n = String(QUEUE_FILES_PREFIX) + n;
+        if (n.endsWith(".okt")) {
+          uint32_t tid = (uint32_t) n.substring(n.lastIndexOf('/') + 1, n.length() - 4).toInt();
+          if (tid && oktScanCount_ < OKT_SCAN_MAX)
+            oktScanIds_[oktScanCount_++] = tid;
+          continue;
+        }
         bool pwg = n.endsWith(".okw");
         if (!pwg && !n.endsWith(".ok")) continue;
         uint32_t id = (uint32_t) n.substring(n.lastIndexOf('/') + 1, n.length() - (pwg ? 4 : 3)).toInt();
@@ -1047,18 +1057,18 @@ bool PrintQueue::openNext() {
     // from a flash-direct spill: the <id>.okt holds its tail) - the plain
     // reader serves the .ok and the engine continues into the .okt when
     // the head runs out only for hybrid slots; flash-head jobs with an
-    // .okt are matched by id here:
+    // .okt are matched by id here.
+    // 2.6.21: the probe open(r) printed a VFS error line on every job
+    // pickup of a NON-hybrid file (the 2.6.20 field log). The directory
+    // walk that found bestId ALREADY SAW every name - record .okt ids
+    // during the walk and probe by that list, zero extra opens.
     oktId_ = 0; oktFile_ = File(); seg1_ = seg2_ = 0;
-    // (head+tail pairs are rare and the head length is the .ok size; the
-    // .okt of a NON-current job is never opened, so the id check below
-    // only fires for the job this reader took)
-    {
-      File probe = LittleFS.open(String(QUEUE_FILES_PREFIX) + bestId + String(".okt"), "r");
-      if (probe) {
-        probe.close();
+    for (uint32_t k = 0; k < oktScanCount_; k++) {
+      if (oktScanIds_[k] == bestId) {
         oktId_ = bestId;      // hybrid: [file head][.okt tail] reading
         seg1_ = (size_t)reader.size();
         seg2_ = 0;
+        break;
       }
     }
     return reader && reader.available() > 0;

@@ -2503,8 +2503,22 @@ void loop() {
       // 2.6.16: static - the raw JetDirect path is also loop()-deep;
       // same canary math as the IPP window above.
       static uint8_t buf[2048];
-      int n = rawClients[i].read(buf, min(av, (int)sizeof(buf)));
-      if (n > 0) {
+      // 2.6.21: drain up to 64 KiB per loop pass in 2 KiB reads. One
+      // read per pass bounded the drain to (2048 / loop-period) B/s: any
+      // loop() slowdown (panel render, heap pulse, engine feed) backed
+      // the lwIP RX window up, the sender stalled, and a Windows
+      // JetDirect sender that stalls long enough goes silent WITHOUT
+      // closing - our 30 s reaper then finalizes a partial job (field
+      // report 29: a whole job stopped at exactly 262144 B and printed
+      // garbage). Draining the socket dry keeps the window open even on
+      // a slow loop pass; the bound keeps one client from monopolizing
+      // a pass (the other slots and the LPT poll still run).
+      size_t drainedThisPass = 0;
+      int n = 0;
+      while (drainedThisPass < 64UL * 1024UL &&
+             (n = rawClients[i].read(buf, min(av, (int)sizeof(buf)))) > 0) {
+        av -= n;  // the bytes we just took leave the available count
+        drainedThisPass += (size_t)n;
         rawLastByte[i] = millis();         // a REAL byte: re-arm the reaper
         recvBytes += (uint32_t)n;    // badge/[dbg] progress while receiving
         // 2.4.12: ONE chunked write per read() - the 2.4.11 loop fed the
@@ -2535,7 +2549,7 @@ void loop() {
             engState = EngineState::IDLE;
             display.setState(uiFor(engState));
           }
-          continue;
+          break;   // 2.6.21: inside the drain while - skip to the next slot
         }
         // 2.4.9: a raw job arriving byte-by-byte left NO trace until the
         // finalize line (the [dbg] приём pulse is 2 s-cadenced). Announce
@@ -2548,12 +2562,19 @@ void loop() {
         // we needed them for). The step is 512 KiB now: a healthy LAN
         // print leaves ~20 lines, a drip still shows movement every
         // announce, and the [dbg] 2 s pulse keeps the fine cadence.
-        if (!rawAnnounced[i] || recvBytes - rawAnnounced[i] >= 512UL * 1024UL) {
+        // 2.6.21: announce the FIRST 2 KiB too, then every 512 KiB. The
+        // 2.6.20 field log had ZERO "приято" lines for a whole 256 KiB
+        // receive (nothing crossed the 512 KiB step) - the log could not
+        // prove the job was even flowing. First announce at 2 KiB keeps
+        // that proof cheap (one line per job), the 512 KiB step keeps the
+        // 11.5 MB spam bound of 2.6.20 (~20 lines per transfer).
+        if (recvBytes - rawAnnounced[i] >= 512UL * 1024UL ||
+            (rawAnnounced[i] < 2048 && recvBytes >= 2048)) {
           logf("[raw] slot %d: приято %s\n", i,
                         fmtBytes((unsigned long)recvBytes).c_str());
           rawAnnounced[i] = recvBytes;
         }
-      }
+      }   // (while-drain loop: 2.6.21; body above ends per-chunk bookkeeping)
       // n <= 0 with available()>0: nothing actually arrived - see the
       // 2.4.8 comment above; rawLastByte stays stale so the reaper below
       // can fire and finalize/close a wordless-but-connected Windows peer.
@@ -2679,6 +2700,31 @@ void loop() {
                     (unsigned)queue.payloadBytes(), queue.pendingCount(),
                     (unsigned)ESP.getFreeHeap(),
                     queue.ramSpoolActive() ? "да" : "НЕТ");
+      // 2.6.21 (field report 29): the receive FROZE at 262144 B for 28 s
+      // with no line saying so - the reaper fired blind. Name a stall the
+      // moment it exists: no growth between two pulses while any raw slot
+      // is still active and its socket reports bytes/connected. The next
+      // field log answers the open question - sender stopped sending, or
+      // server stopped reading - with data instead of silence.
+      static unsigned long stallPrev = 0;
+      static uint8_t stallSaid = 0;
+      if (recvBytes == stallPrev && recvBytes > 0) {
+        if (!stallSaid) {
+          for (int s = 0; s < MAX_RAW_CLIENTS; s++) {
+            if (rawActive[s] && rawSpooled[s]) {
+              int avx = rawClients[s] ? rawClients[s].available() : -1;
+              logf("[dbg] приём стоит: байт=%lu, сокет %d available=%d, connected=%d\n",
+                   (unsigned long)recvBytes, s, avx,
+                   rawClients[s] ? (int)rawClients[s].connected() : 0);
+              break;
+            }
+          }
+          stallSaid = 1;
+        }
+      } else {
+        stallPrev = recvBytes;
+        stallSaid = 0;
+      }
     }
   } else {
     if (millis() - lastDbg > 10000) {

@@ -411,6 +411,12 @@ private:
   // (tailFileBytes_ folded into hybridTail_). Set at endJob; cleaned by
   // finishCurrent/removeJobById/purgeQueue/begin-purge when the job dies.
   size_t   hybridTail_[MAX_CONCURRENT_JOBS] = {0, 0, 0, 0};
+  // 2.6.21: .okt ids seen by openNext()'s directory walk (the hybrid
+  // tails of flash-head jobs). Replaces the open("r") probe on <id>.okt -
+  // a probe on a missing file prints a VFS error line per pickup.
+  static const int OKT_SCAN_MAX = 8;
+  mutable uint32_t oktScanIds_[OKT_SCAN_MAX] = {0};
+  mutable int oktScanCount_ = 0;
   // 2.6.1 canStore() cache (see the comment there): verdict + stamp.
   bool     canStore_ = true;
   uint32_t canStoreAt_ = 0;
