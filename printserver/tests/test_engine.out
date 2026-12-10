@@ -24,6 +24,15 @@ ok:   dead port: exactly deadAt bytes went out
 ok:   startJob opens a writer
 ok:   dead port: queue healthy for the next job
 ok:   dead port: next job byte-exact
+ok:   spill hybrid: endJob finalizes
+ok:   spill hybrid: pwg flavour intact
+ok:   spill hybrid: decoder survives the join (DONE)
+ok:   spill hybrid: no 'line too wide' at the PSRAM->flash join
+ok:   pwg stall: startJob
+ok:   pwg stall: endJob
+ok:   pwg stall: LIVE port holds the job
+ok:   pwg stall: job still current
+ok:   pwg stall: resumes to DONE
 ok:   startJob opens a writer
 ok:   hold: deselect on live port holds (BUSY)
 ok:   hold: prefix out, no more bytes lost

@@ -215,7 +215,11 @@ int PrintQueue::purgeQueue() {
       closeReader_();
     } else if (reader) {
       // a flash current job: remove its file (+ the .okt tail hybrid,
-      // by bookkeeping - no exists() probe, no VFS noise)
+      // by bookkeeping - no exists() probe, no VFS noise).
+      // 2.6.23: close the readers FIRST - littlefs refuses unlinking an
+      // open file ("Failed to unlink ... Has open FD" in the field log).
+      oktFile_.close(); oktFile_ = File();
+      reader.close(); reader = File();
       if (oktId_) LittleFS.remove(String(QUEUE_FILES_PREFIX) + oktId_ + String(".okt"));
       LittleFS.remove(jobPath(curId, true) + (curIsPwg ? "w" : ""));
       closeReader_();
@@ -506,8 +510,23 @@ void PrintQueue::write(int clientId, const uint8_t* buf, size_t len) {
       // the caller answers "больше ОЗУ+флэш спула" honestly. A no-PSRAM
       // box (stageBuf_ null) never reaches here - it runs flash-direct
       // below, the 2.4.17 contract.
-      uint8_t* grown = tailAlloc(tailBuf_[clientId], tailLen_[clientId],
-                                 tailCap_[clientId], buf, len);
+      // 2.6.23 (field report 33, "line too wide" at 81% = the PSRAM->
+      // flash-tail join): once ANY byte has spilled to the flash tail,
+      // the PSRAM tail is FROZEN - every later chunk goes to flash too.
+      // The reader serves [stage][PSRAM tail][flash tail] in that ORDER,
+      // so a chunk that lands in PSRAM AFTER flash bytes were written
+      // is served BEFORE them: stream inversion. On the device
+      // getFreePsram() FLUCTUATES (async buffers freed mid-receive), so
+      // tailAlloc() could succeed again after the spill - host proof:
+      // ceiling raised mid-job => first divergence exactly at the join
+      // => decoder reads garbage as a page header => "line too wide",
+      // distorted bottom of the last printed sheet. The spilled latch
+      // (tailFileSpilledAt_) is exactly that boundary: set once, checked
+      // FIRST from now on - not only when growth fails.
+      uint8_t* grown = tailFile_[clientId]
+                           ? nullptr
+                           : tailAlloc(tailBuf_[clientId], tailLen_[clientId],
+                                       tailCap_[clientId], buf, len);
       if (!grown) {
         // 2.6.15 (field report 24, the 12-sheet PDF): PSRAM said no -
         // the job now SPILLS to the flash tail instead of dying. The
@@ -1213,6 +1232,12 @@ void PrintQueue::finishCurrent() {
   // core's VFS prints an error line per miss and the field log fills
   // with "[E] open(): /q/N.okt does not exist" noise (the 2.6.19 log
   // had exactly that for .tail on every accept).
+  // 2.6.23 (field log 33): the .okt unlink ran BEFORE oktFile_.close() -
+  // littlefs refuses removing an open file ("Failed to unlink ... Has
+  // open FD", the orphan tail then survives the boot purge's unknown
+  // extension). Close FIRST, then remove: same order every other file
+  // in this teardown already uses.
+  if (oktFile_) { oktFile_.close(); oktFile_ = File(); }
   if (oktId_) {
     LittleFS.remove(String(QUEUE_FILES_PREFIX) + oktId_ + String(".okt"));
     if (slot >= 0) hybridTail_[slot] = 0;

@@ -271,6 +271,12 @@ public:
   // the engine gates feed() on this and decides completion by its absence.
   bool needsPump() const { return oCount > 0 || pendEmit != Emit::NONE; }
 
+  // 2.6.23 (live-box catch): the engine's hold path clears the stalled
+  // latch when the port is alive again - the sink retried after the
+  // deselect spell then behaves normally (the ring kept the unsent
+  // bytes; they re-emit on the next pump).
+  void unlatchStall() { if (outFailed) { outFailed = false; lastErr = nullptr; } }
+
   // Call when input ends. Queues the trailing form feed; a pending row/
   // prologue emission is NOT overwritten - the epilogue chains AFTER it
   // (pendEpiAfter), so nothing is lost. The job only completes when

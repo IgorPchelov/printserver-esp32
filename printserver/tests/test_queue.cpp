@@ -1028,6 +1028,41 @@ int main() {
     }
   }
 
+  // ============ group 16: 2.6.23 field report 33 - the spill ORDER
+  // INVERSION. After the flash tail opens, tailAlloc() could still
+  // succeed on later chunks (device: getFreePsram() fluctuates up
+  // mid-receive) - those bytes landed in the PSRAM tail AFTER flash
+  // bytes were written, but the reader serves [PSRAM tail][flash tail],
+  // so the stream reached the printer INVERTED: the decoder read garbage
+  // as a page header ("line too wide" at the 81% join, distorted bottom
+  // of the last printed sheet). The latch: once tailFile_ exists, every
+  // chunk goes to flash - order is physical write order.
+  {
+    lfsGlueFormat();
+    PrintQueue q; q.begin();
+    uint8_t* stage = (uint8_t*)malloc(1024);
+    q.testInstallStage(0, stage, 1024);
+    CHECK(q.startJob(0), "spill order: startJob");
+    q.testCapTail(2048);                    // PSRAM tight: spill early
+    std::vector<uint8_t> doc;
+    for (int i = 0; i < 20000; i++) doc.push_back((uint8_t)(i & 0xFF));
+    size_t fed = 0;
+    while (fed < doc.size()) {
+      size_t n = 512; if (fed + n > doc.size()) n = doc.size() - fed;
+      if (fed == 8192) q.testCapTail(1024 * 1024);  // PSRAM "recovers"
+      q.write(0, doc.data() + fed, n); fed += n;
+    }
+    CHECK(q.endJob(0, false), "spill order: endJob finalizes the hybrid");
+    CHECK(q.openNext(), "spill order: engine takes it");
+    std::vector<uint8_t> out; uint8_t* p = nullptr; size_t n = 0;
+    while ((n = q.readSpan(p, 333)) != 0) {
+      out.insert(out.end(), p, p + n); q.consume(n);
+    }
+    CHECK(out == doc, "spill order: [stage][PSRAM][flash] NOT inverted");
+    q.finishCurrent();
+    free(stage);
+  }
+
   // ============ group 15: 2.6.22 field report 30 - the resident PWG
   // flavour wipe. endJob() cleared writerIsPwg[] for the NEXT job on the
   // slot, but a RESIDENT job's only flavour carrier was that same array -

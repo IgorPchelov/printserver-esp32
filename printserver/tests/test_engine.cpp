@@ -56,6 +56,7 @@ struct FakePort : PrintEngine::Port {
   std::vector<uint8_t> sent;
   int chunk = -1;                 // -1 = takes the whole block
   int deadAt = -1;
+  int stallAfter = -1;             // 2.6.23: TIMEOUT (stall) after N bytes
   bool everAlive = false;         // 2.6.22: alive() - deselect holds when true
   int calls = 0;
   int timeouts = 0;               // calls that ended with a partial run
@@ -65,6 +66,12 @@ struct FakePort : PrintEngine::Port {
                                      uint32_t, size_t& done) override {
     calls++;
     done = 0;
+    // 2.6.23 stall knob: while active the port takes only stallAfter
+    // bytes then reports TIMEOUT forever (the live printer busy spell)
+    if (stallAfter >= 0 && (int)sent.size() >= stallAfter) {
+      timeouts++; lastTimeoutCall = calls;
+      return PrintEngine::PortResult::TIMEOUT;
+    }
     if (deadAt >= 0 && (int)sent.size() >= deadAt)
       return PrintEngine::PortResult::DESELECTED;
     size_t n = chunk < 0 ? len : ((size_t)chunk < len ? (size_t)chunk : len);
@@ -256,6 +263,83 @@ int main() {
     CHECK(runEngine(e2) == PrintEngine::Step::DONE, "dead port: queue healthy for the next job");
     CHECK(std::string(port2.sent.begin(), port2.sent.end()) == "ALIVE",
           "dead port: next job byte-exact");
+  }
+
+  // ==== group 7c: 2.6.23 (field report 33) - the hybrid spill-order
+  // regression at ENGINE level: a PWG job whose PSRAM tail spills to
+  // flash MID-DOC and the PSRAM "recovers" right after (the device's
+  // fluctuating getFreePsram()). Pre-fix the decoder read the inverted
+  // stream and died with "line too wide" at the join (= 81% of the
+  // field job). Post-fix: DONE, whole job decoded.
+  lfsGlueFormat();
+  {
+    PrintQueue q; q.begin();
+    uint8_t* stage = (uint8_t*)malloc(64 * 1024);
+    q.testInstallStage(0, stage, 64 * 1024);
+    q.startJob(0);
+    q.markFormat(0, true);
+    q.testCapTail(128 * 1024);            // tight: spill mid-doc
+    std::vector<uint8_t> doc = buildPwgDoc(60);
+    while (doc.size() < 218 * 1024) {
+      std::vector<uint8_t> m = buildPwgDoc(1);
+      doc.insert(doc.end(), m.begin() + 4, m.end());
+    }
+    size_t fed = 0;
+    while (fed < doc.size()) {
+      size_t n = 2048; if (fed + n > doc.size()) n = doc.size() - fed;
+      if (fed == 100 * 1024) q.testCapTail(8 * 1024 * 1024);  // PSRAM "recovers"
+      q.write(0, doc.data() + fed, n); fed += n;
+    }
+    CHECK(q.endJob(0, false), "spill hybrid: endJob finalizes");
+    CHECK(q.openNext() && q.currentJobIsPwg(), "spill hybrid: pwg flavour intact");
+    PwgToPcl pwg; FakePort port;
+    pwg.setBatchOut(nullptr);              // engine path: no sink = no output needed
+    PrintEngine e(q, pwg, port);
+    PrintEngine::Step s = PrintEngine::Step::BUSY;
+    int guard = 0;
+    while (s != PrintEngine::Step::DONE && s != PrintEngine::Step::FAILED && guard++ < 5000000) s = e.step();
+    CHECK(s == PrintEngine::Step::DONE, "spill hybrid: decoder survives the join (DONE)");
+    CHECK(std::string(pwg.lastError() ? pwg.lastError() : "") != "line too wide",
+          "spill hybrid: no 'line too wide' at the PSRAM->flash join");
+    free(stage);
+  }
+
+  // ==== group 5c: 2.6.23 (live-box catch) - the PWG pump stall on a
+  // LIVE port holds too. portAlive_ used to refresh only on the RAW
+  // path, so a PWG job's "output stalled" read a stale false and the
+  // job dropped (live 6.8 MB job died at 109 KB while the printer was
+  // merely busy). The stall must HOLD; the port returning completes it.
+  lfsGlueFormat();
+  {
+    PrintQueue q; q.begin();
+    uint8_t* stage = (uint8_t*)malloc(4096);
+    q.testInstallStage(0, stage, 4096);
+    std::vector<uint8_t> doc = buildPwgDoc(2);
+    CHECK(q.startJob(0), "pwg stall: startJob");
+    q.write(0, doc.data(), doc.size());
+    q.markFormat(0, true);
+    CHECK(q.endJob(0, false), "pwg stall: endJob");
+    PwgToPcl pwg; FakePort port; port.everAlive = true; port.deadAt = 4;
+    // the batch sink wired to the FakePort: DESELECTED -> FAIL (stall)
+    static FakePort* stPort = nullptr;
+    stPort = &port;
+    pwg.setBatchOut([](void*, const uint8_t* buf, size_t len, size_t& done) -> PwgToPcl::Sink {
+      size_t d = 0;
+      PrintEngine::PortResult r = stPort->writeBlock(buf, len, 60, d);
+      done = d;
+      return r == PrintEngine::PortResult::OK ? PwgToPcl::Sink::OK
+             : r == PrintEngine::PortResult::DESELECTED ? PwgToPcl::Sink::FAIL
+                                                        : PwgToPcl::Sink::HOLD;
+    });
+    PrintEngine e(q, pwg, port);
+    PrintEngine::Step s = PrintEngine::Step::BUSY;
+    for (int i = 0; i < 300 && s == PrintEngine::Step::BUSY; i++) s = e.step();
+    CHECK(s == PrintEngine::Step::BUSY, "pwg stall: LIVE port holds the job");
+    CHECK(q.currentJobId() != 0, "pwg stall: job still current");
+    port.deadAt = -1;                   // the port returns (SELECT back)
+    for (int i = 0; i < 50000 && s != PrintEngine::Step::DONE && s != PrintEngine::Step::FAILED; i++) s = e.step();
+    CHECK(s == PrintEngine::Step::DONE, "pwg stall: resumes to DONE");
+    free(stage);
   }
 
   // ==== group 5b: 2.6.22 (field report 30) - deselect on a LIVE port HOLDS

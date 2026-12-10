@@ -146,6 +146,13 @@ private:
 
   // ---- PWG path ----
   Step stepPwg() {
+    // 2.6.23 (live-box catch): portAlive_ was only refreshed on the RAW
+    // path - on a PWG job it held the last RAW job's stale value (false
+    // after boot), so the "output stalled" hold never fired and a LIVE
+    // port's PWG job still dropped (live log: 6.8 MB job died at 109 KB
+    // with the printer busy). Refresh it HERE: the sink just talked to
+    // the port, its verdict is the freshest truth.
+    portAlive_ = port_.alive();
     // 1) output first: the ring may hold PCL bytes the port has not taken
     //    yet (or a pending emission). pump() under the port budget.
     if (pwg_.needsPump()) {
@@ -158,8 +165,10 @@ private:
         // possible mid-page, so hold the pump and let the .ino's OFFLINE
         // wait (SELECT returns -> the operator re-feeds paper) end with
         // a drop only when the port never saw life at all.
-        if (String(pwg_.lastError()) == "output stalled" && portAlive_)
+        if (String(pwg_.lastError()) == "output stalled" && portAlive_) {
+          if (port_.alive()) pwg_.unlatchStall();   // port back: retry the sink
           return Step::BUSY;          // hold: sink stalled but port alive
+        }
         dropJob(); return Step::FAILED;
       }
       if (pf == PwgToPcl::Feed::HELD) return Step::BUSY;   // busy port: later pass
@@ -197,7 +206,18 @@ private:
       // healthy second page). The queue's readSpan hands the SAME span
       // again until consume() is called explicitly.
       queue_.consume(1);
-      if (f == PwgToPcl::Feed::FAIL) { spanLen_ = 0; dropJob(); return Step::FAILED; }
+      // 2.6.23: the feed-loop twin of the pump hold - feed() latches
+      // outFailed the same way and returns FAIL forever after a sink
+      // refusal; on a LIVE port that spell must HOLD too (the box's
+      // 6.8 MB job died through exactly this leak).
+      if (f == PwgToPcl::Feed::FAIL) {
+        if (String(pwg_.lastError()) == "output stalled" && portAlive_) {
+          if (port_.alive()) pwg_.unlatchStall(); // port back: retry
+          spanLen_ = 0;
+          return Step::BUSY;            // hold: the port will come back
+        }
+        spanLen_ = 0; dropJob(); return Step::FAILED;
+      }
       if (f == PwgToPcl::Feed::HELD) { spanLen_ = 0; return Step::BUSY; }
       if (pwg_.needsPump()) { spanLen_ = 0; return Step::BUSY; }
     }

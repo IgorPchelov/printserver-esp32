@@ -256,6 +256,10 @@ ok:   startJob opens a writer
 ok:   endJob finalizes a complete job
 ok:   ram-test: a stage holding a job is left alone (passes)
 ok:   ram-test: the job in the stage is intact
+ok:   spill order: startJob
+ok:   spill order: endJob finalizes the hybrid
+ok:   spill order: engine takes it
+ok:   spill order: [stage][PSRAM][flash] NOT inverted
 ok:   resident pwg: startJob
 ok:   resident pwg: endJob keeps the job resident
 ok:   resident pwg: job waits
