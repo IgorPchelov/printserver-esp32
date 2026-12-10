@@ -126,4 +126,12 @@ private:
   unsigned long recvDone = 0, recvTotal = 0;
   bool printerProblem = false;       // paper-out/error beats the percent line
   bool dirty = true;
+  // 2.6.18 (field report 27): the last frame actually SENT over I2C (the
+  // render() key: lines + scroll offsets + icon phase + queue digit) and
+  // when. Identical content is not re-sent until the forced refresh
+  // (OLED_FORCED_REFRESH_MS in the .cpp) - every frame is 512 bytes of
+  // I2C that block loop() for 12-46 ms, and the idle box used to push
+  // them four times a second.
+  String lastFrame = "";
+  uint32_t lastSentMs = 0;
 };

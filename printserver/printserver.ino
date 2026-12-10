@@ -548,8 +548,12 @@ PwgToPcl::Sink pwgOut(void*, uint8_t b) {
 // моментально, Android долго". The batch run shares one budget; a
 // mid-run busy stops it with the prefix counted, pump() retries from the
 // remainder - the engine stays non-blocking exactly as before.
-PwgToPcl::Sink pwgOutBatch(void*, const uint8_t* buf, size_t len) {
-  size_t done = 0;
+PwgToPcl::Sink pwgOutBatch(void*, const uint8_t* buf, size_t len, size_t& done) {
+  // 2.6.18: `done` is filled by writeBlockBudget() - the prefix the port
+  // strobed before the budget expired. The decoder advances its ring by
+  // exactly that prefix, so a mid-run stop costs nothing: the remainder
+  // retries after the panel slice and NO byte is sent twice (see PwgToPcl.h
+  // for the 2.6.18 field defect this closes).
   ParallelPort::WriteResult r =
       lpt.writeBlockBudget(buf, len, PWG_PUMP_BUDGET_MS, &done);
   printBytes += done;
@@ -2402,7 +2406,12 @@ void setup() {
     // "ошибка принтера" (not a bare "ошибка"): in AP mode the user thought
     // the box itself / the WiFi was failing, while this is the LPT ERROR line.
     if (s == LptStatus::ERROR_STATE) display.setError("ошибка принтера");
-    else display.clearError();
+    // 2.6.18 (field report 27): no clearError() on the other transitions.
+    // The lines flap ONLINE<->BUSY many times a second while printing, and
+    // every flap wiped a transient banner ("переполнение памяти", "нет
+    // ответа LPT") the operator had not read yet. A banner now expires by
+    // itself after OLED_ERROR_SHOW_MS; only the paper-out "wait for the
+    // operator" flow keeps its own line-2 wording.
   };
   display.setPrinterStatus(lpt.status());   // pump the boot-time status in:
   // with no printer on the port the display must say "принтер не подключен"

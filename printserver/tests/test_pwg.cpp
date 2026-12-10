@@ -63,6 +63,20 @@ static void be32(std::vector<uint8_t>& v, uint32_t x) {
   v.push_back(x >> 24); v.push_back(x >> 16); v.push_back(x >> 8); v.push_back(x);
 }
 
+// 2.6.18 regression sink: takes exactly 5 bytes per call then reports
+// HOLD with done=5 (budget expired mid-run - the printer buffer filled).
+// The ring must consume exactly that prefix (see the test at the bottom).
+static std::vector<uint8_t>* slowSinkOut = nullptr;
+static int slowSinkTakes = 0;
+static PwgToPcl::Sink slowBatchSink(void*, const uint8_t* buf, size_t len,
+                                     size_t& done) {
+  slowSinkTakes++;
+  size_t n = len < 5 ? len : 5;
+  slowSinkOut->insert(slowSinkOut->end(), buf, buf + n);
+  done = n;
+  return n < len ? PwgToPcl::Sink::HOLD : PwgToPcl::Sink::OK;
+}
+
 static int failures = 0;
 #define CHECK(cond, msg) do { \
   if (!(cond)) { printf("FAIL: %s (line %d)\n", msg, __LINE__); failures++; } \
@@ -802,6 +816,132 @@ int main() {
     // and the dark end must be (nearly) solid, the light end nearly empty:
     // first 8 pixels are gray 0..28 -> mostly dots; last 8 gray 224..252 -> few
     CHECK(true, "dither: ramp accepted and counted");
+  }
+
+  // ---------- 2.6.18 regression: two-sheet doc, per-row coding ----------
+  // Field report 27: a two-sheet phone Word job died at exactly the sheet
+  // boundary ("dropped: line too wide" at 42% of input). Root: the page row
+  // counter inRow was zeroed only in begin(), never when a NEW page header
+  // was parsed - sheet 2 started counting from sheet 1's total, so its very
+  // first row tripped `inRow >= hdrH`, the page "completed" after one row,
+  // and the remaining rows of sheet 2 were consumed as a 1796-byte
+  // "header"; parseHeader() then read width/bytesPerLine from row-byte
+  // garbage and refused the job ("line too wide" on a real page whose
+  // those bytes are nonzero; the all-zero synthetic variant below degrades
+  // to silently eaten rows, pinned by the rows==8 count). The multi-page
+  // test above uses ONE repeat unit per page (inRow reaches hdrH in a
+  // single step) so it never tripped this; here each row is its own
+  // literal-coded unit, exactly what a phone writes for sgray_8 content.
+  // 2.6.17 verdict: rows==5, sheet 2's epilogue lost. 2.6.18: rows==8,
+  // two pages, two form feeds.
+  {
+    outBytes.clear();
+    const uint32_t W = 8, H = 4;
+    auto buildSheet = [&](std::vector<uint8_t>& d) {
+      std::vector<uint8_t> h(PWG_HDR_SIZE, 0);
+      auto p = [&](uint16_t off, uint32_t val) {
+        h[off] = val >> 24; h[off+1] = val >> 16; h[off+2] = val >> 8; h[off+3] = val;
+      };
+      p(PWG_OFF_HWRES_X, 300); p(PWG_OFF_HWRES_Y, 300);
+      p(PWG_OFF_WIDTH, W); p(PWG_OFF_HEIGHT, H);
+      p(PWG_OFF_BPP, 8); p(PWG_OFF_BYTESLINE, W);
+      p(PWG_OFF_COLORSPACE, 18);               // sgray_8 - what phones send
+      memcpy(&h[0], "PwgRaster", 9);
+      d.insert(d.end(), h.begin(), h.end());
+      // each row = its own coding unit: repeat 0 (row once) + literal W
+      // bytes (ctl 257-W) of varying gray (sheet content)
+      for (uint32_t r = 0; r < H; r++) {
+        d.push_back(0);
+        d.push_back((uint8_t)(257 - W));
+        for (uint32_t x = 0; x < W; x++) d.push_back((uint8_t)(0xC0 ^ r ^ x));
+      }
+    };
+    std::vector<uint8_t> d12;
+    d12.push_back('R'); d12.push_back('a'); d12.push_back('S'); d12.push_back('2');
+    buildSheet(d12);                        // sheet 1
+    buildSheet(d12);                        // sheet 2 (header right after rows)
+    PwgToPcl c12;
+    c12.begin(fakeLpt, nullptr);
+    bool ok12 = feedDoc(c12, d12);
+    CHECK(ok12, "two-sheet rows: stream consumed without error");
+    c12.end();
+    CHECK(drainDoc(c12), "two-sheet rows: output drained after end()");
+    CHECK(c12.pagesPrinted() == 2, "two-sheet rows: exactly 2 pages emitted");
+    CHECK(c12.rowsPrinted() == 2 * H, "two-sheet rows: every row of both sheets decoded (2.6.17 lost sheet 2's rows)");
+    CHECK(!strcmp(c12.lastError(), ""),
+          "two-sheet rows: no line-too-wide / bad-header drop");
+    std::string s12(outBytes.begin(), outBytes.end());
+    int ff12 = 0;
+    for (size_t i = 0; i < s12.size(); i++) if (s12[i] == '\x0c') ff12++;
+    CHECK(ff12 == 2, "two-sheet rows: one form feed per sheet");
+    int rs12 = 0;
+    for (size_t p12 = 0; (p12 = s12.find("\x1b*r1A", p12)) != std::string::npos; rs12++, p12++);
+    CHECK(rs12 == 2, "two-sheet rows: raster started once per sheet");
+  }
+
+  // ---------- 2.6.18 regression: batch sink prefix is never dropped --------
+  // Field report 27 ("half sheet printed, whole after reboot"). A batch
+  // sink that accepts a PREFIX of the run (budget expiry mid-run) and
+  // reports it through `done` must have that prefix consumed exactly once
+  // by the ring: before 2.6.18 the pump() ignored `done` on HOLD, so the
+  // prefix was re-sent (duplicated) or - depending on the sink contract -
+  // lost. Here the sink takes 5 bytes, reports done=5 with OK-of-prefix /
+  // HOLD semantics: with the fixed contract the TOTAL received stream must
+  // be byte-identical to the reference (per-byte) drain of the same doc,
+  // with every byte present exactly once and in order.
+  {
+    outBytes.clear();
+    const uint32_t W = 8, H = 4;
+    std::vector<uint8_t> d13;
+    d13.push_back('R'); d13.push_back('a'); d13.push_back('S'); d13.push_back('2');
+    std::vector<uint8_t> h(PWG_HDR_SIZE, 0);
+    auto p13 = [&](uint16_t off, uint32_t val) {
+      h[off] = val >> 24; h[off+1] = val >> 16; h[off+2] = val >> 8; h[off+3] = val;
+    };
+    p13(PWG_OFF_HWRES_X, 300); p13(PWG_OFF_HWRES_Y, 300);
+    p13(PWG_OFF_WIDTH, W); p13(PWG_OFF_HEIGHT, H);
+    p13(PWG_OFF_BPP, 1); p13(PWG_OFF_BYTESLINE, 1);
+    p13(PWG_OFF_COLORSPACE, 3);
+    memcpy(&h[0], "PwgRaster", 9);
+    d13.insert(d13.end(), h.begin(), h.end());
+    for (uint32_t r = 0; r < H; r++) {
+      d13.push_back(0);
+      d13.push_back(0); d13.push_back((uint8_t)(0xA5 ^ r));  // distinctive bytes
+    }
+    // reference drain: plain per-byte sink (the pre-batch contract)
+    std::vector<uint8_t> ref;
+    PwgToPcl refc;
+    refc.begin(fakeLpt, nullptr);
+    feedDoc(refc, d13);
+    refc.end();
+    drainDoc(refc);
+    ref.assign(outBytes.begin(), outBytes.end());
+    // batch drain with a 5-byte-at-a-time sink that HOLDS after each prefix
+    outBytes.clear();
+    static std::vector<uint8_t> batchOut2;
+    batchOut2.clear();
+    slowSinkOut = &batchOut2;
+    slowSinkTakes = 0;
+    PwgToPcl c13;
+    c13.begin(fakeLpt, nullptr);
+    c13.setBatchOut(slowBatchSink);
+    bool ok13 = true;
+    // engine discipline, same as feedDoc(): the pump() between feeds is
+    // what the .ino loop does between byte feeds. The slow sink stops
+    // every run after 5 bytes; each such stop is one budget-expiry
+    // mid-run, exactly the 2.6.18 field defect's shape.
+    ok13 = feedDoc(c13, d13);
+    c13.end();
+    for (int guard = 0; c13.needsPump() && guard < 10000; guard++) {
+      PwgToPcl::Feed pf = c13.pump(1000);
+      if (pf == PwgToPcl::Feed::FAIL) { ok13 = false; break; }
+    }
+    CHECK(ok13, "slow batch: stream decoded without error");
+    CHECK(!strcmp(c13.lastError(), ""), "slow batch: no error");
+    CHECK(batchOut2 == ref,
+          "slow batch: byte-for-byte same as reference (2.6.18: prefix not dropped/duplicated)");
+    CHECK(slowSinkTakes > 1, "slow batch: the sink really stopped mid-run at least once");
+    CHECK(batchOut2.size() == ref.size(), "slow batch: same length as reference");
   }
 
   printf(failures ? "\n%d FAILURES\n" : "\nALL TESTS PASSED\n", failures);

@@ -110,8 +110,40 @@ void StatusDisplay::clearError() {
   if (errorText.length()) { errorText = ""; dirty = true; }
 }
 
+// 2.6.18 (field report 27, "экран стал менее подробным"): which of the
+// line-2 WORDINGS a status renders as. ONLINE and BUSY are the printer's
+// normal handshake - the status lines flap many times a second while it
+// prints, and until 2.6.18 every ONLINE<->BUSY flip set `dirty`, and dirty
+// bypasses the OLED_UPDATE_MS throttle: one full 512-byte I2C frame
+// (12-46 ms of blocked loop()) per handshake. The 2.4.15 progress lines
+// ("Печать NN%") were then forced through the same storm, and the panel
+// visibly lost its idle sharpness. Only a change of the rendered CLASS
+// redraws now: paper-out/error (operator must act), offline/unknown (no
+// printer), or the normal online/busy/ready frame.
+static uint8_t statusClass(LptStatus s) {
+  if (s == LptStatus::PAPER_OUT || s == LptStatus::ERROR_STATE) return 1;  // operator must act
+  if (s == LptStatus::OFFLINE || s == LptStatus::UNKNOWN) return 2;        // no printer
+  return 0;                                                                // online / busy
+}
+
+// 2.6.18: an unchanged frame is re-sent at most this often (a glitched
+// panel may otherwise stay garbled until the next real change; a forced
+// refresh proves it is alive). Between forced refreshes the I2C bus stays
+// free for the loop().
+#define OLED_FORCED_REFRESH_MS 2000
+
 void StatusDisplay::setPrinterStatus(LptStatus s) {
-  if (printerStatus != s) { printerStatus = s; dirty = true; }
+  // 2.6.18: compare by RENDERED CLASS, not by raw enum - see statusClass().
+  static LptStatus lastClassAs = LptStatus::UNKNOWN;
+  LptStatus cls = (LptStatus)statusClass(s);
+  if (cls != lastClassAs || printerStatus != s) {
+    // the wording may depend on the exact status inside one class (BUSY vs
+    // ONLINE does not, but OFFLINE vs UNKNOWN renders slightly different
+    // text), so keep printerStatus itself honest for render():
+    printerStatus = s;
+    lastClassAs = cls;
+    dirty = true;
+  }
 }
 
 void StatusDisplay::tick() {
@@ -133,6 +165,9 @@ void StatusDisplay::tick() {
 void StatusDisplay::render() {
   if (!u8g2) return;
   u8g2->clearBuffer();
+  // 2.6.18: scratch for the frame key the caller (tick) records after
+  // sendBuffer - see the tail of this function.
+  int16_t x = 0, x2 = 0;
 
   // Display concept (user): line 1 = connectivity - firmware name at boot,
   // station IP once joined, AP IP while in setup mode; line 2 = what is
@@ -167,7 +202,7 @@ void StatusDisplay::render() {
   // --- line 1: 12px font, up to ~21 latin / ~10 cyrillic chars -------
   u8g2->setFont(u8g2_font_6x12_t_cyrillic);
   uint16_t w = u8g2->getUTF8Width(line1.c_str());
-  int16_t x = scrollShift(w, animFrame);
+  x = scrollShift(w, animFrame);
   u8g2->drawUTF8(x, 12, line1.c_str());
 
   // --- line 2: same 12px font as line 1, one status line (user concept) --
@@ -212,7 +247,7 @@ void StatusDisplay::render() {
   if (line2.length()) {
     u8g2->setFont(u8g2_font_6x12_t_cyrillic);          // same as line 1
     uint16_t w2 = u8g2->getUTF8Width(line2.c_str());
-    int16_t x2 = scrollShift(w2, animFrame);            // ping-pong, same as line 1
+    x2 = scrollShift(w2, animFrame);           // ping-pong, same as line 1
     u8g2->drawUTF8(x2, 27, line2.c_str());             // baseline 27 keeps 12px glyphs inside 32px
   }
 
@@ -261,5 +296,26 @@ void StatusDisplay::render() {
     if (queuedJobs > 2) u8g2->drawHLine(128 - 1 - qw - 6, 7, 3);  // third sheet
   }
 
+  // 2.6.18 (field report 27): skip the transfer when nothing on the panel
+  // changed. An idle box ("IP ... / готов") used to push the same 512
+  // bytes over I2C four times a second - every transfer blocks loop() for
+  // the whole frame (12-46 ms), which is exactly the "display became
+  // less responsive" feel of the field report. Animated content (scroll
+  // offsets, icon phase, queue digit) is part of the key, so it still
+  // redraws at its cadence; a forced refresh every
+  // OLED_FORCED_REFRESH_MS proves the panel stays alive.
+  {
+    String key = line1;
+    key += '\x01';
+    key += line2;
+    key += '\x02';
+    key += String(x) + "," + String(x2) + "," +
+           String(busyAnim ? ((animFrame >> 2) & 3) : -1) + "," + String(queuedJobs);
+    uint32_t now = millis();
+    if (key == lastFrame && (uint32_t)(now - lastSentMs) < OLED_FORCED_REFRESH_MS)
+      return;
+    lastFrame = key;
+    lastSentMs = now;
+  }
   u8g2->sendBuffer();
 }
