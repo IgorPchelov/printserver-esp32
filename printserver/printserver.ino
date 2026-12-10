@@ -552,6 +552,10 @@ struct LptPort : PrintEngine::Port {
                      ? PrintEngine::PortResult::DESELECTED
                      : PrintEngine::PortResult::TIMEOUT;
   }
+  // 2.6.22: SELECT seen at least once - a mid-job deselect then HOLDS the
+  // job (the engine waits for the printer to come back) instead of
+  // dropping a healthy multi-megabyte print at 14%.
+  bool alive() const override { return lpt.selectEverWired(); }
 } lptPort;
 PrintEngine engine(queue, pwg, lptPort);
 
@@ -639,6 +643,12 @@ void processQueue() {
     return;
   }
   // ---- one engine step ----
+  // 2.6.22: latch the flavour BEFORE stepping - step() clears the
+  // engine's state_ on DONE/FAILED (state_==PWG false at the verdict
+  // line), so a completed PWG job printed the RAW verdict text "[q] raw
+  // job complete" since the 2.6.19 engine refactor - the job itself
+  // decoded correctly, only the log line lied about its flavour.
+  bool stepWasPwg = engine.isPwg();
   PrintEngine::Step s = engine.step();
   if (s == PrintEngine::Step::IDLE) return;   // nothing to do
   if (engine.active() && engineJobId != queue.currentJobId()) {
@@ -663,8 +673,8 @@ void processQueue() {
       break;                     // work done or busy port; next pass continues
     case PrintEngine::Step::DONE: {
       // the job finished fully - epilogue drained (PWG) / last span out (RAW)
-      logln(engine.isPwg() ? "[pwg] job complete (epilogue drained)"
-                          : "[q] raw job complete");
+      logln(stepWasPwg ? "[pwg] job complete (epilogue drained)"
+                       : "[q] raw job complete");
       queue.markJobState(engineJobId, 9);      // completed
       engineJobId = 0;
       engState = EngineState::IDLE;
@@ -675,7 +685,7 @@ void processQueue() {
       // the job died: decoder error (bad sync/header/line too wide) or a
       // dead port. Say WHY: pwg.lastError() is the exact reason; the OLED
       // gets the short human text ("output stalled" = LPT dead).
-      String pwgErr = engine.isPwg() ? String(pwg.lastError()) : String("нет ответа LPT");
+      String pwgErr = stepWasPwg ? String(pwg.lastError()) : String("нет ответа LPT");
       logln(String("[pwg] dropped: ") + pwgErr);
       display.setError(pwgErr == "output stalled" ? "нет ответа LPT" : "битый файл");
       lastPwgFed = 0;            // drop latches no numerator
@@ -1831,6 +1841,17 @@ void handleIpp(WiFiClient c) {
       // Send-Document from the Create-Job pairing. Spool straight here.
       {
         queue.markFormat(slot, isPwg);
+        // 2.6.22 (field reports 30-31, the blank-sheets incident): the
+        // attribute says image/pwg-raster, but the phone may send the
+        // raster anyway even with octet-stream/default format (the field
+        // logs' 7.4 MB jobs were classified raw and fed to the printer
+        // as raw PCL - tens of blank sheets). Sniff the PWG magic on the
+        // FIRST bytes of the document: "RaS2" at the stream head IS the
+        // format, whatever the attribute claims. The classifier runs
+        // once per job (first 4 document bytes), costs nothing mid-loop.
+        // (The raw-9100 path gains the same sniff below - see the
+        // first-byte gate comment there.)
+        uint32_t magic = 0; uint8_t magicGot = 0;   // 2.6.22: PWG magic sniff
         recvBytes = 0;                  // fresh progress counter (2.4.7)
         uint32_t spoolStartMs = millis();   // 2.6.6: verdict line time/rate
         // 2.4.15: LENGTH-framed bodies promise their exact size - the OLED
@@ -1876,6 +1897,25 @@ void handleIpp(WiFiClient c) {
         if (noWindow) { truncated = true; }
         while (!truncated && (r = bs.read(buf, BUFN)) != 0) {
           if (r < 0) { truncated = true; break; }
+          // 2.6.22: PWG magic sniff on the document's first 4 bytes -
+          // "RaS2" IS image/pwg-raster regardless of the attribute (the
+          // field jobs arrived with no format attribute at all and the
+          // raster hit the printer as raw PCL: blank sheets). One check
+          // per job, zero cost after the 4th byte.
+          if (magicGot < 4) {
+            for (int mi = 0; mi < r && magicGot < 4; mi++)
+              magic = (magic << 8) | buf[mi], magicGot++;
+            if (magicGot == 4) {
+              if (magic == 0x52615332u /* "RaS2" */) {
+                if (!isPwg) logln("[ipp] PWG-магия RaS2 в документе без атрибута - конвертирую как image/pwg-raster");
+                isPwg = true;
+              } else if (isPwg) {
+                logln("[ipp] документ не начинается с RaS2 при заявленном image/pwg-raster - печатаю как raw");
+                isPwg = false;
+              }
+              queue.markFormat(slot, isPwg);   // re-classify BEFORE finalize
+            }
+          }
           queue.write(slot, buf, (size_t)r);
           if (queue.writerFailed(slot)) { full = true; break; }
           if (queue.ramRefused(slot)) { ramOver = true; break; }
@@ -2457,6 +2497,14 @@ void loop() {
           rawSniffLen[i] = (uint8_t)sl;
           continue;
         }
+        // 2.6.22 (field reports 30-31): PWG magic on 9100 too. A phone
+        // or a "print to file" sender may drop a PWG raster on the raw
+        // port; the engine would passthrough it into the printer as if
+        // it were PCL (blank sheets, the raster never draws a dot). The
+        // first 4 bytes "RaS2" decide the job's flavour HERE, at the same
+        // gate that already knows the stream's identity - markFormat
+        // before the first spool write below.
+        bool sniffPwg = (sl >= 4 && !memcmp(sbuf, "RaS2", 4));
         // 5 bytes that are NOT HTTP/PDF: a real print stream. Commit the
         // slot and write the prefix as the job's first bytes.
         // 2.6.12 (field report 21): the ghost-job guard. Both crash boots
@@ -2484,6 +2532,9 @@ void loop() {
         rawAnnounced[i] = 0;    // fresh announce bookkeeping for THIS job
         recvBytes = 0;               // fresh progress counter for THIS job (2.4.7)
         recvTotal = 0;               // 2.4.15: raw 9100 announces no size
+        queue.markFormat(i, sniffPwg);  // 2.6.22: RaS2 magic -> PWG decode
+        if (sniffPwg)
+          logln("[raw] PWG-магия RaS2 на порту 9100 - конвертирую как image/pwg-raster");
         queue.write(i, sbuf, 5);      // the sniffed prefix is job data
         recvBytes = 5;
         // RECEIVING only from IDLE. Overwriting PRINTING here would pause the

@@ -1028,6 +1028,39 @@ int main() {
     }
   }
 
+  // ============ group 15: 2.6.22 field report 30 - the resident PWG
+  // flavour wipe. endJob() cleared writerIsPwg[] for the NEXT job on the
+  // slot, but a RESIDENT job's only flavour carrier was that same array -
+  // openNext() read it AFTER the wipe and every resident IPP job printed
+  // as "raw passthrough" (the phone's PWG raster went to the printer as
+  // raw bytes: tens of blank sheets, Лог_2/3). The durable isPwgJob_[]
+  // keeps the flavour until the engine actually takes the job.
+  {
+    lfsGlueFormat();
+    PrintQueue q; q.begin();
+    uint8_t* stage = (uint8_t*)malloc(4096);
+    q.testInstallStage(0, stage, 4096);
+    CHECK(q.startJob(0), "resident pwg: startJob");
+    q.write(0, (const uint8_t*)"RaS2....", 8);
+    q.markFormat(0, true);                      // image/pwg-raster
+    CHECK(q.endJob(0, false), "resident pwg: endJob keeps the job resident");
+    CHECK(q.hasData(), "resident pwg: job waits");
+    CHECK(q.openNext(), "resident pwg: engine takes it");
+    CHECK(q.currentJobIsPwg(),
+          "resident pwg: flavour survives endJob (the 2.6.21 wipe bug)");
+    q.finishCurrent();                       // void: the drain contract
+    // the flash home never had the bug (.okw extension); a raw resident
+    // still classifies raw - the flag is real, not stuck-on
+    CHECK(q.startJob(0), "resident raw: startJob");
+    q.write(0, (const uint8_t*)"PCL!", 4);
+    q.markFormat(0, false);
+    CHECK(q.endJob(0, false), "resident raw: endJob");
+    CHECK(q.openNext(), "resident raw: engine takes it");
+    CHECK(!q.currentJobIsPwg(), "resident raw: flavour stays raw");
+    q.finishCurrent();                       // void: the drain contract
+    free(stage);
+  }
+
   printf(failures ? "\n%d FAILURES\n" : "\nALL QUEUE TESTS PASSED\n", failures);
   return failures ? 1 : 0;
 }

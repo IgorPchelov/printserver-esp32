@@ -354,6 +354,7 @@ bool PrintQueue::startJob(int clientId) {
   if (writers[clientId]) writers[clientId].close();
   writerIds[clientId] = nextId;
   writerBytes[clientId] = 0;
+  isPwgJob_[clientId] = false;             // 2.6.22: fresh job, fresh flavour
   stageLen_[clientId] = 0;                    // 2.5.0: fresh RAM stage
   writerFailed_[clientId] = false;
   ramRefused_[clientId] = false;
@@ -418,6 +419,7 @@ bool PrintQueue::startJob(int clientId) {
 void PrintQueue::markFormat(int clientId, bool pwgRaster) {
   if (clientId < 0 || clientId >= MAX_CONCURRENT_JOBS) return;
   writerIsPwg[clientId] = pwgRaster;   // honored at endJob() via file extension
+  isPwgJob_[clientId] = pwgRaster;     // 2.6.22: durable copy for resident homes
 }
 
 // 2.6.13: grow (or first-allocate) a job's PSRAM tail for one more chunk.
@@ -1020,7 +1022,9 @@ bool PrintQueue::openNext() {
   if (bestSlot >= 0 && (bestId == 0 || bestResident < bestId)) {
     // resident (or hybrid) home: the slot's stage+tails are the job bytes
     curId = bestResident;
-    curIsPwg = writerIsPwg[bestSlot];
+    // 2.6.22: writerIsPwg[bestSlot] was already wiped by endJob for the
+    // resident home - the durable isPwgJob_[] is the flavour carrier.
+    curIsPwg = isPwgJob_[bestSlot];
     resident_ = true;
     curSlot_ = bestSlot;
     resOff_ = 0;

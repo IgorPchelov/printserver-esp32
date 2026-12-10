@@ -56,9 +56,11 @@ struct FakePort : PrintEngine::Port {
   std::vector<uint8_t> sent;
   int chunk = -1;                 // -1 = takes the whole block
   int deadAt = -1;
+  bool everAlive = false;         // 2.6.22: alive() - deselect holds when true
   int calls = 0;
   int timeouts = 0;               // calls that ended with a partial run
   int lastTimeoutCall = 0;        // call number of the latest partial run
+  bool alive() const override { return everAlive; }
   PrintEngine::PortResult writeBlock(const uint8_t* buf, size_t len,
                                      uint32_t, size_t& done) override {
     calls++;
@@ -254,6 +256,32 @@ int main() {
     CHECK(runEngine(e2) == PrintEngine::Step::DONE, "dead port: queue healthy for the next job");
     CHECK(std::string(port2.sent.begin(), port2.sent.end()) == "ALIVE",
           "dead port: next job byte-exact");
+  }
+
+  // ==== group 5b: 2.6.22 (field report 30) - deselect on a LIVE port HOLDS
+  // the job instead of dropping it. Лог_1: a healthy 11.6 MB socket job
+  // died at 14% with "нет ответа LPT" because a mid-job deselect (paper
+  // feed, SELECT glitch) killed it. alive() = the port saw life once.
+  lfsGlueFormat();
+  {
+    PrintQueue q; q.begin();
+    FakePort port; port.deadAt = 12; port.everAlive = true;
+    PwgToPcl pwg;
+    PrintEngine e(q, pwg, port);
+    spoolRaw(q, 0, std::string(48, 'd'));
+    // the engine steps forever without finishing (hold, not drop):
+    PrintEngine::Step last = PrintEngine::Step::IDLE;
+    for (int i = 0; i < 50; i++) last = e.step();
+    CHECK(last == PrintEngine::Step::BUSY, "hold: deselect on live port holds (BUSY)");
+    CHECK(port.sent.size() == 12, "hold: prefix out, no more bytes lost");
+    CHECK(q.currentJobId() != 0, "hold: the job is still the engine's");
+    // the port comes back (deadAt off): the SAME job completes byte-exact
+    port.deadAt = -1;
+    for (int i = 0; i < 500 && last != PrintEngine::Step::DONE; i++) last = e.step();
+    CHECK(last == PrintEngine::Step::DONE, "hold: resumed job completes");
+    CHECK(port.sent.size() == 48, "hold: whole job went out after recovery");
+    CHECK(std::string(port.sent.begin(), port.sent.end()) == std::string(48, 'd'),
+          "hold: byte-exact after the deselect spell");
   }
 
   // ============ group 6: RESIDENT job prints from RAM ======================

@@ -59,6 +59,10 @@ public:
     virtual ~Port() {}
     virtual PortResult writeBlock(const uint8_t* buf, size_t len,
                                   uint32_t budgetMs, size_t& done) = 0;
+    // 2.6.22: has the port EVER seen a live printer (SELECT asserted at
+    // least once since boot)? A deselect mid-job on such a port HOLDS the
+    // job; a port that never saw life fails fast as before.
+    virtual bool alive() const { return false; }
   };
 
   // step verdicts for the .ino loop:
@@ -146,7 +150,18 @@ private:
     //    yet (or a pending emission). pump() under the port budget.
     if (pwg_.needsPump()) {
       PwgToPcl::Feed pf = pwg_.pump(PWG_PUMP_BUDGET_MS);
-      if (pf == PwgToPcl::Feed::FAIL) { dropJob(); return Step::FAILED; }
+      if (pf == PwgToPcl::Feed::FAIL) {
+        // 2.6.22: "output stalled" (the LPT sink refused - the very
+        // incident of Лог_2/3's blank-sheet jobs dying at 6 KB) holds a
+        // LIVE port's job: the decoder latched outFailed but the port
+        // came back; un-latch by ending the decoder run cleanly is NOT
+        // possible mid-page, so hold the pump and let the .ino's OFFLINE
+        // wait (SELECT returns -> the operator re-feeds paper) end with
+        // a drop only when the port never saw life at all.
+        if (String(pwg_.lastError()) == "output stalled" && portAlive_)
+          return Step::BUSY;          // hold: sink stalled but port alive
+        dropJob(); return Step::FAILED;
+      }
       if (pf == PwgToPcl::Feed::HELD) return Step::BUSY;   // busy port: later pass
       return Step::BUSY;                                   // drained this slice
     }
@@ -209,6 +224,7 @@ private:
     size_t done = 0;
     PortResult r = port_.writeBlock(span_ + spanOff_, left,
                                     RAW_WRITE_BUDGET_MS, done);
+    portAlive_ = port_.alive();
     if (done > left) done = left;
     spanOff_ += done;
     fedRaw_ += done;
@@ -218,7 +234,20 @@ private:
     // run of this module: RAW jobs looped endlessly).
     queue_.consume(done);
     if (done == left) spanLen_ = 0;
-    if (r == PortResult::DESELECTED) { dropJob(); return Step::FAILED; }
+    // 2.6.22 (field report 30, the 2-of-12-sheets print): DESELECTED no
+    // longer kills a LIVE job. The port can deselect mid-job (buffer-full
+    // glitch on SELECT, a paper jam the operator clears, a lead that
+    // reseats) - Лог_1 shows the port flipping готов/занят/нет бумаги
+    // right before the engine dropped a healthy 11.6 MB job at 14%.
+    // A port that has EVER seen life (selectEverWired) gets the same
+    // contract the .ino gives OFFLINE: HOLD the job, keep the span, wait
+    // for SELECT to come back. Only a port that never saw life fails
+    // fast (nothing is wired: the job would never go anywhere).
+    if (r == PortResult::DESELECTED) {
+      if (portAlive_) return Step::BUSY;   // hold: resume when SELECT returns
+      dropJob();
+      return Step::FAILED;
+    }
     if (done < left) return Step::BUSY;   // budget expired mid-run
     return Step::BUSY;
   }
@@ -235,4 +264,5 @@ private:
   uint32_t fedRaw_ = 0;
   uint32_t fed_ = 0;        // (PWG: mirrors pwg_.inputFed(); kept for accessors)
   bool inputEof_ = false;  // PWG: input ended, drain stage running
+  bool portAlive_ = false; // 2.6.22: the port saw life (SELECT) - deselect holds
 };

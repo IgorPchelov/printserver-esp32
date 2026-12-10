@@ -253,6 +253,17 @@ private:
   uint32_t writerIds[MAX_CONCURRENT_JOBS] = {0};
   size_t   writerBytes[MAX_CONCURRENT_JOBS] = {0};
   bool     writerIsPwg[MAX_CONCURRENT_JOBS] = {false};
+  // 2.6.22 (field report 30, the blank-sheets incident): the RESIDENT
+  // job's flavour. endJob() wipes writerIsPwg[] at its end (line for the
+  // next job on the slot), but a RESIDENT job's only flavour carrier IS
+  // that array - openNext() read it AFTER endJob had already erased it,
+  // so every resident IPP job classified "raw passthrough" and the engine
+  // fed PWG raster bytes straight into the printer (blank sheets, tens
+  // of them - the raster's control bytes never drew a dot). The flash
+  // homes never had the bug: the .okw extension carries the flavour on
+  // disk. This array is NOT wiped by endJob; only startJob (fresh job)
+  // and finishCurrent/dropCurrent (job fully ended) clear it.
+  bool     isPwgJob_[MAX_CONCURRENT_JOBS] = {false};
   bool     writerFailed_[MAX_CONCURRENT_JOBS] = {false}; // a write didn't fit
   bool     ramRefused_[MAX_CONCURRENT_JOBS] = {false};  // 2.5.0: > stage capacity
   // ---- the reader (2.6.19: one current job, two possible homes) ----

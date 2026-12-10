@@ -256,5 +256,14 @@ ok:   startJob opens a writer
 ok:   endJob finalizes a complete job
 ok:   ram-test: a stage holding a job is left alone (passes)
 ok:   ram-test: the job in the stage is intact
+ok:   resident pwg: startJob
+ok:   resident pwg: endJob keeps the job resident
+ok:   resident pwg: job waits
+ok:   resident pwg: engine takes it
+ok:   resident pwg: flavour survives endJob (the 2.6.21 wipe bug)
+ok:   resident raw: startJob
+ok:   resident raw: endJob
+ok:   resident raw: engine takes it
+ok:   resident raw: flavour stays raw
 
 ALL QUEUE TESTS PASSED

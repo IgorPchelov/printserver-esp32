@@ -25,6 +25,13 @@ ok:   startJob opens a writer
 ok:   dead port: queue healthy for the next job
 ok:   dead port: next job byte-exact
 ok:   startJob opens a writer
+ok:   hold: deselect on live port holds (BUSY)
+ok:   hold: prefix out, no more bytes lost
+ok:   hold: the job is still the engine's
+ok:   hold: resumed job completes
+ok:   hold: whole job went out after recovery
+ok:   hold: byte-exact after the deselect spell
+ok:   startJob opens a writer
 ok:   resident: job stayed in PSRAM
 ok:   resident: engine completes
 ok:   resident: content byte-exact from the RAM span
