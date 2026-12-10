@@ -850,6 +850,118 @@ int main() {
             "no-stage: flash-direct round-trip intact");
     }
 
+    // ---------- group 14: HYBRID TAIL AS .okt (2.6.20, field crash) ------
+    // The field log: an 11.5 MB raw job (12-page PDF) crossed PSRAM into
+    // the flash tail; endJob() then RE-SERIALIZED the whole job into a
+    // new .tmp - a second full flash write with no free-space guard - and
+    // the box died inside lfs_alloc (IntegerDivideByZero) at finalize.
+    // 2.6.20: the .tail is renamed to <id>.okt (zero payload writes) and
+    // the reader walks [stage][PSRAM][.okt]. These groups pin the new
+    // contract:
+    //  a) finalize does not grow flash by the stage+PSRAM parts
+    //  b) the .okt dies with the job (bookkeeping, no VFS noise)
+    //  c) a genuinely-full flash refuses endJob honestly (no crash)
+    //  d) honest freeBytes(): RAM bytes are NOT flash bytes; the open
+    //     flash tail IS
+    {
+      // -- (a)+(b): finalize renames, then finishCurrent cleans up --
+      lfsGlueFormat();
+      PrintQueue q;
+      q.begin();
+      uint8_t* stage = (uint8_t*)malloc(1024);
+      q.testInstallStage(0, stage, 1024);
+      q.startJob(0);
+      q.testCapTail(2 * 1024);
+      std::string doc;
+      doc += "RaS2";
+      for (size_t i = 4; i < 65536; i++) doc += (char)((i * 11 + 5) & 0xFF);
+      for (size_t off = 0; off < doc.size(); off += 977) {
+        size_t n = doc.size() - off < 977 ? doc.size() - off : 977;
+        q.write(0, (const uint8_t*)doc.data() + off, n);
+      }
+      size_t freeBefore = q.freeBytes();        // with the open .tail
+      CHECK(q.endJob(0, false), "okt: hybrid finalizes");
+      size_t freeAfter = q.freeBytes();
+      // a rename moves nothing: free-bytes must be IDENTICAL. The old
+      // re-write would have eaten ~64 KiB (the whole job again) - and on
+      // a genuinely full disk it was the lfs_alloc crash of the field log.
+      CHECK(freeAfter == freeBefore,
+            "okt: finalize did NOT re-write the job (rename moves nothing)");
+      // one .okt file in the directory, no .tmp, no .tail
+      {
+        int okt = 0, tmp = 0, tail = 0, ok = 0;
+        File dir = LittleFS.open("/q");
+        File f;
+        while ((f = dir.openNextFile())) {
+          String n = f.name();
+          if (n.indexOf(".okt") >= 0) okt++;
+          if (n.indexOf(".tmp") >= 0) tmp++;
+          if (n.indexOf(".tail") >= 0) tail++;
+          if (n.indexOf(".ok") >= 0 && n.indexOf(".okt") < 0) ok++;
+          f.close();
+        }
+        dir.close();
+        CHECK(okt == 1, "okt: exactly one .okt (the renamed tail)");
+        CHECK(tmp == 0 && tail == 0 && ok == 0,
+              "okt: no .tmp/.tail/.ok scratch left behind");
+      }
+      // the three-segment reader: byte-exact across [stage][PSRAM][.okt]
+      CHECK(q.openNext() && q.currentJobSize() == doc.size(),
+            "okt: reader sees the whole job size");
+      std::string out;
+      while (q.currentJobId()) {
+        uint8_t* p = nullptr;
+        size_t n = q.readSpan(p, 4096);
+        if (!n) break;
+        out.append((const char*)p, n);
+        q.consume(n);
+      }
+      CHECK(out == doc, "okt: byte-exact [stage][PSRAM][.okt] span walk");
+      q.finishCurrent();
+      // (b) the .okt died with the job - directory empty again
+      {
+        int files = 0;
+        File dir = LittleFS.open("/q");
+        File f;
+        while ((f = dir.openNextFile())) { files++; f.close(); }
+        dir.close();
+        CHECK(files == 0, "okt: .okt removed with the job (bookkeeping)");
+      }
+      CHECK(q.pendingCount() == 0, "okt: pending 0 after the job");
+      free(stage);
+    }
+
+    // -- (d) honest freeBytes: RAM homes are not flash; tails are --
+    // (cap the tail BEFORE the writes: the 2.6.13 tail grows by doubling
+    // only on GROWTH - a big existing cap absorbs later chunks without
+    // hitting the test ceiling, and no flash tail ever opens)
+    {
+      lfsGlueFormat();
+      PrintQueue q;
+      q.begin();
+      size_t empty = q.freeBytes();
+      uint8_t* stage = (uint8_t*)malloc(1024);
+      q.testInstallStage(0, stage, 1024);
+      q.startJob(0);
+      q.testCapTail(2 * 1024);    // from byte one: PSRAM tail <= 2 KiB
+      // 64 KiB: stage 1 KiB + PSRAM tail 2 KiB + ~61 KiB flash .tail
+      std::string doc(65536, 'x');
+      q.write(0, (const uint8_t*)doc.data(), doc.size());
+      size_t withTail = q.freeBytes();
+      CHECK(withTail < empty,
+            "okt: the OPEN flash tail IS counted (the 2.6.19 lie)");
+      CHECK(empty - withTail <= 64 * 1024,
+            "okt: the open tail counts once, ~its own size");
+      CHECK(q.freeBytes() == empty - (empty - withTail),
+            "okt: accounting is stable between calls (no double count)");
+      q.endJob(0, false);
+      // after the rename the accounting must be IDENTICAL (rename moves
+      // nothing): free-bytes unchanged by finalize
+      CHECK(q.freeBytes() == withTail,
+            "okt: finalize (rename) does not change free-bytes");
+      free(stage);
+    }
+
     // ---------- group 13b: PSRAM stage SELF-TEST (2.5.3) ----------
     // The 2.5.2 raw PSRAM probe read unmapped space and killed the box;
     // the test now goes through the stages the heap really handed out.

@@ -2539,10 +2539,16 @@ void loop() {
         }
         // 2.4.9: a raw job arriving byte-by-byte left NO trace until the
         // finalize line (the [dbg] приём pulse is 2 s-cadenced). Announce
-        // the first byte and then every full 16 KiB - the log now tells
-        // the same story IPP's "[ipp] Print-Job: N B stored" does, and the
-        // user can see the Windows drip is actually MOVING.
-        if (!rawAnnounced[i] || recvBytes - rawAnnounced[i] >= 16UL * 1024UL) {
+        // the first byte and then each step - the log now tells the same
+        // story IPP's "[ipp] Print-Job: N B stored" does.
+        // 2.6.20 (field log, the 12-page PDF): the 2.4.9 step was 16 KiB
+        // - an 11.5 MB spool over a healthy LAN printed ~470 lines in one
+        // transfer, evicting EVERYTHING else from the 8 KB log ring (the
+        // boot banner and the spill verdict were gone before the crash
+        // we needed them for). The step is 512 KiB now: a healthy LAN
+        // print leaves ~20 lines, a drip still shows movement every
+        // announce, and the [dbg] 2 s pulse keeps the fine cadence.
+        if (!rawAnnounced[i] || recvBytes - rawAnnounced[i] >= 512UL * 1024UL) {
           logf("[raw] slot %d: приято %s\n", i,
                         fmtBytes((unsigned long)recvBytes).c_str());
           rawAnnounced[i] = recvBytes;

@@ -229,6 +229,18 @@ ok:   no-stage: ramSpoolActive false
 ok:   startJob opens a writer
 ok:   endJob finalizes a complete job
 ok:   no-stage: flash-direct round-trip intact
+ok:   okt: hybrid finalizes
+ok:   okt: finalize did NOT re-write the job (rename moves nothing)
+ok:   okt: exactly one .okt (the renamed tail)
+ok:   okt: no .tmp/.tail/.ok scratch left behind
+ok:   okt: reader sees the whole job size
+ok:   okt: byte-exact [stage][PSRAM][.okt] span walk
+ok:   okt: .okt removed with the job (bookkeeping)
+ok:   okt: pending 0 after the job
+ok:   okt: the OPEN flash tail IS counted (the 2.6.19 lie)
+ok:   okt: the open tail counts once, ~its own size
+ok:   okt: accounting is stable between calls (no double count)
+ok:   okt: finalize (rename) does not change free-bytes
 ok:   ram-test: a healthy stage passes
 ok:   ram-test: a pass keeps the RAM spool
 ok:   startJob opens a writer

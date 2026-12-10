@@ -36,6 +36,10 @@ ok:   abort: queue consistent after abort
 ok:   startJob opens a writer
 ok:   abort: next job completes
 ok:   abort: next job's bytes at the port tail
+ok:   hybrid print: job finalizes
+ok:   hybrid print: engine completes
+ok:   hybrid print: byte-exact across [stage][PSRAM][.okt]
+ok:   hybrid print: queue empty, .okt cleaned
 ok:   startJob opens a writer
 ok:   perf: 384 KiB job completes
 ok:   perf: all bytes reached the port

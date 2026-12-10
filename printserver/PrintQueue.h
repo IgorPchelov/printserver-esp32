@@ -371,23 +371,46 @@ private:
   // only when flash refused the write (job keeps its home - the caller
   // may retry later; nothing is lost).
   bool     residentToFlash_(int slot);
-  // 2.6.19: append a flash-spilled job's tails [stage][PSRAM tail][flash
-  // tail] to its OPEN .tmp writer (the flash-direct + spill case; one
-  // file, one order, no scratch copies). Returns false when flash refused
-  // mid-write (the caller discards honestly).
-  bool     residentToFlashAppend_(int clientId);
   // 2.6.19: close the current reader WITHOUT removing the job (used when
   // the engine finishes a job: the pending job is spent and its home is
   // released right here, so this doubles as the cleanup).
   void     closeReader_() {
     reader.close();
     reader = File();
+    oktFile_.close();               // 2.6.20: the hybrid tail reader
+    oktFile_ = File();
+    oktId_ = 0;
+    seg1_ = seg2_ = 0;
     if (resident_) releaseStage(curSlot_);
     resident_ = false;
     curSlot_ = -1;
     resOff_ = 0;
     winLen_ = 0;
   }
+  // ---- 2.6.20: the hybrid job's FLASH TAIL becomes its final home ----
+  // The field crash (log 2.6.19, the 12-page 11.5 MB PDF over raw 9100):
+  // endJob() re-serialized the whole hybrid [stage][PSRAM][.tail] into a
+  // NEW .tmp - a SECOND full flash write (~11.5 MB) with ~2.4 MB free and
+  // NO free-space guard, walking littlefs into lfs_alloc's div-by-zero
+  // (the same 2.4.10/2.6.12 crash family). The .tail already IS the
+  // bytes: finalize now only CLOSES it and renames to <id>.okt - zero
+  // payload writes, one rename. The job's print path reads three segments
+  // [stage][PSRAM tail][.okt window] through readSpan; the bookkeeping
+  // below says which segment a resident/hybrid reader is in.
+  // oktId_ != 0: the CURRENT reader's job has a flash tail under
+  // /q/<oktId_>.okt (opened lazily by readSpan). Set by openNext().
+  mutable uint32_t oktId_ = 0;
+  mutable File oktFile_;           // lazy-opened .okt of the current job
+  // the 3-segment geometry of the job being read:
+  //   [0, seg1_)            = stage bytes (PSRAM)
+  //   [seg1_, seg1_+seg2_)  = PSRAM tail bytes
+  //   [seg1_+seg2_, +okt)   = the .okt flash tail
+  mutable size_t seg1_ = 0;        // stageLen of the reader's slot
+  mutable size_t seg2_ = 0;        // PSRAM tailLen of the reader's slot
+  // per-slot: the finalized hybrid job kept its flash tail as <id>.okt
+  // (tailFileBytes_ folded into hybridTail_). Set at endJob; cleaned by
+  // finishCurrent/removeJobById/purgeQueue/begin-purge when the job dies.
+  size_t   hybridTail_[MAX_CONCURRENT_JOBS] = {0, 0, 0, 0};
   // 2.6.1 canStore() cache (see the comment there): verdict + stamp.
   bool     canStore_ = true;
   uint32_t canStoreAt_ = 0;

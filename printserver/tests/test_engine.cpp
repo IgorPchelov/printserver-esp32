@@ -295,6 +295,36 @@ int main() {
           "abort: next job's bytes at the port tail");
   }
 
+  // ===== group 7b: the HYBRID job (2.6.20 field crash shape) ============
+  // The field log: 11.5 MB over raw 9100 - PSRAM head+tail, the rest in
+  // the flash tail; the box died in endJob's re-serialization. Now the
+  // tail stays the job's tail and the ENGINE must walk all three
+  // segments and print byte-exact.
+  lfsGlueFormat();
+  {
+    PrintQueue q; q.begin();
+    uint8_t* stage = (uint8_t*)malloc(1024);
+    q.testInstallStage(0, stage, 1024);
+    q.startJob(0);
+    q.testCapTail(2 * 1024);       // force the flash tail early
+    std::string doc;               // 64 KiB: [1K stage][2K PSRAM][61K .okt]
+    doc += "RaS2";
+    for (size_t i = 4; i < 65536; i++) doc += (char)((i * 13 + 7) & 0xFF);
+    for (size_t off = 0; off < doc.size(); off += 977) {
+      size_t n = doc.size() - off < 977 ? doc.size() - off : 977;
+      q.write(0, (const uint8_t*)doc.data() + off, n);
+    }
+    CHECK(q.endJob(0, false), "hybrid print: job finalizes");
+    FakePort port; port.chunk = 700;   // partial runs across segment joins
+    PwgToPcl pwg;
+    PrintEngine e(q, pwg, port);
+    CHECK(runEngine(e) == PrintEngine::Step::DONE, "hybrid print: engine completes");
+    CHECK(std::string(port.sent.begin(), port.sent.end()) == doc,
+          "hybrid print: byte-exact across [stage][PSRAM][.okt]");
+    CHECK(q.pendingCount() == 0, "hybrid print: queue empty, .okt cleaned");
+    free(stage);
+  }
+
   // ============ group 8: perf - the span discipline ========================
   // Count VFS reads on the flash path: the host shim's File::read is the
   // littlefs read the device pays per window fill. The 2.6.18 engine paid
