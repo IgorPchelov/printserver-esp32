@@ -8,6 +8,7 @@
 #include <string>
 #include "../PrintQueue.h"
 #include "../PwgToPcl.h"
+#include "../PrintEngine.h"
 #include "../config.h"
 
 static int failures = 0;
@@ -23,28 +24,38 @@ static void spool(PrintQueue& q, int clientId, const char* data, bool pwg) {
   CHECK(q.endJob(clientId, false), "endJob finalizes a complete job");
 }
 
-// drain the reader fully; returns everything read
+// drain the reader fully; returns everything read (2.6.19: one job at a
+// time - openNext, readSpan until exhausted, finishCurrent, repeat)
 static std::string drain(PrintQueue& q) {
   std::string out;
-  while (q.hasData()) {
-    int b = q.readByte();
-    if (b < 0) break;
-    out.push_back((char)b);
-    if ((int)out.size() > 100000) break;   // safety
+  while (q.openNext()) {
+    for (;;) {
+      uint8_t* p = nullptr;
+      size_t n = q.readSpan(p, 4096);
+      if (!n) break;
+      out.append((const char*)p, n);
+      q.consume(n);
+      if (out.size() > 100000) return out;   // safety
+    }
+    q.finishCurrent();
   }
   return out;
 }
 
-// read ONLY the current job (stops at the job boundary - hasData() will
-// have advanced the reader to the next job)
+// read ONLY the current job (2.6.19: the job switch is explicit - take a
+// job with openNext(), drain it, finish it with finishCurrent())
 static std::string readJob(PrintQueue& q) {
   std::string out;
+  if (!q.openNext()) return out;
   uint32_t id = q.currentJobId();
-  while (q.hasData() && q.currentJobId() == id) {
-    int b = q.readByte();
-    if (b < 0) break;
-    out.push_back((char)b);
+  while (q.currentJobId() == id) {
+    uint8_t* p = nullptr;
+    size_t n = q.readSpan(p, 256);
+    if (!n) break;
+    out.append((const char*)p, n);
+    q.consume(n);
   }
+  q.finishCurrent();
   return out;
 }
 
@@ -64,7 +75,7 @@ int main() {
     CHECK(q.payloadBytes() == 8, "one spooled job: payload counts its bytes");
     CHECK(q.pendingCount() == 1, "one job spooled: pending 1");
     CHECK(q.hasData(), "job is ready to print");
-    CHECK(q.currentJobId() == 1, "first job id is 1");
+    CHECK(q.openNext() && q.currentJobId() == 1, "first job taken: id is 1");
     CHECK(!q.currentJobIsPwg(), "raw job: currentJobIsPwg false");
     std::string out = drain(q);
     CHECK(out == "HelloPCL", "round-trip content matches");
@@ -73,33 +84,42 @@ int main() {
     CHECK(q.payloadBytes() == 0, "payload back to 0 after the job printed");
   }
 
-  // ---------- group 2: the JOB BOUNDARY precondition (engine bug A) ------
-  // hasData() must switch currentJobId()/currentJobIsPwg() to the NEXT job
-  // as soon as the current one is exhausted - WITH bytes still unread. The
-  // print engine relies on this to re-arm the PWG decoder at the boundary
-  // (printserver.ino: engineSwitchJob). Pin the contract here.
+  // ---------- group 2: the JOB BOUNDARY contract (2.6.19: explicit) ------
+  // Jobs switch ONLY through openNext() - hasData() reports, it never
+  // moves the reader (the 2.6.18 while-condition moved jobs mid-page and
+  // the running job's epilogue died undrained). The old implicit-switch
+  // precondition is now: job 1 drains to exhaustion, finishCurrent()
+  // releases it, openNext() presents job 2 with the right id + flavour.
   lfsGlueFormat();
   {
     PrintQueue q;
     q.begin();
     spool(q, 0, "AAA", false);       // job 1: raw
     spool(q, 1, "PWG!", true);       // job 2: pwg raster
-    CHECK(q.hasData() && q.currentJobId() == 1 && !q.currentJobIsPwg(),
-          "reader starts on job 1 (raw)");
+    CHECK(q.hasData(), "jobs are waiting");
+    CHECK(q.openNext() && q.currentJobId() == 1 && !q.currentJobIsPwg(),
+          "openNext takes job 1 (raw)");
     std::string out;
     for (int i = 0; i < 3; i++) {
-      // job 1 has exactly 3 bytes: after the last one is consumed the next
-      // hasData() call must already present job 2
-      int b = q.readByte();
-      out.push_back((char)b);
+      uint8_t* p = nullptr;
+      size_t n = q.readSpan(p, 1);
+      CHECK(n == 1, "one byte per readSpan(1)");
+      out.push_back((char)*p);
+      q.consume(1);
     }
     CHECK(out == "AAA", "job 1 content intact");
-    CHECK(q.hasData() && q.currentJobId() == 2 && q.currentJobIsPwg(),
-          "job boundary: id + isPwg switch to job 2 while it has data");
+    uint8_t* p = nullptr;
+    CHECK(q.readSpan(p, 8) == 0, "job 1 exhausted: readSpan says EOF");
+    CHECK(q.hasData() == false, "job 1 done: hasData false (no silent switch)");
+    q.finishCurrent();
+    CHECK(q.openNext() && q.currentJobId() == 2 && q.currentJobIsPwg(),
+          "job boundary: openNext presents job 2 with id + flavour");
     out.clear();
-    while (q.hasData()) { int b = q.readByte(); if (b < 0) break; out.push_back((char)b); }
-    CHECK(out == "PWG!", "job 2 content intact");
+    for (;;) { int b = q.readByte(); if (b < 0) break; out.push_back((char)b); }
+    CHECK(out == "PWG!", "job 2 content intact (legacy readByte path)");
+    q.finishCurrent();
     CHECK(!q.hasData(), "both jobs drained");
+    CHECK(!q.openNext(), "openNext: nothing left to take");
   }
 
   // ---------- group 2b: payload of an OPEN .tmp writer (2.4.8) ----------
@@ -151,7 +171,7 @@ int main() {
     // too): job ids never wrap onto old filenames (stale job-uri safety),
     // content is fresh
     spool(q2, 0, "four", true);
-    CHECK(q2.hasData() && q2.currentJobId() == 10, "new job got id 10 (past purged 1,2,9)");
+    CHECK(q2.openNext() && q2.currentJobId() == 10, "new job got id 10 (past purged 1,2,9)");
     CHECK(readJob(q2) == "four", "fresh job content intact");
     CHECK(!q2.hasData(), "queue drained");
     // a second "reboot" on an EMPTY queue is a no-op, not an error
@@ -198,10 +218,10 @@ int main() {
     spool(q, 0, "job1", false);
     spool(q, 1, "job2", false);
     CHECK(q.pendingCount() == 2, "two jobs pending");
-    CHECK(q.hasData() && q.readByte() == 'j', "read one byte of job 1");
+    CHECK(q.openNext() && q.readByte() == 'j', "read one byte of job 1");
     q.dropCurrent();
     CHECK(q.pendingCount() == 1, "dropCurrent decrements pending");
-    CHECK(q.hasData() && q.currentJobId() == 2, "next job after drop");
+    CHECK(q.openNext() && q.currentJobId() == 2, "next job after drop (openNext)");
     drain(q);
     CHECK(q.pendingCount() == 0, "pending 0 after draining");
   }
@@ -217,10 +237,10 @@ int main() {
     q.markFormat(3, true);
     CHECK(q.endJob(0, false) && q.endJob(3, false), "both finalize");
     // lowest id first: slot 0's job
-    CHECK(q.hasData() && q.currentJobId() == 1 && !q.currentJobIsPwg(),
+    CHECK(q.openNext() && q.currentJobId() == 1 && !q.currentJobIsPwg(),
           "slot 0's job is first (raw)");
     CHECK(readJob(q) == "A", "job 1 content intact");
-    CHECK(q.hasData() && q.currentJobId() == 2 && q.currentJobIsPwg(),
+    CHECK(q.openNext() && q.currentJobId() == 2 && q.currentJobIsPwg(),
           "slot 3's job is second (pwg)");
     CHECK(readJob(q) == "B", "job 2 content intact");
   }
@@ -369,7 +389,7 @@ int main() {
     CHECK(!q.removeJobById(2), "cancel: same id gone -> false");
     CHECK(!q.removeJobById(0), "cancel: id 0 rejected");
     CHECK(!q.removeJobById(999), "cancel: unknown id -> false");
-    CHECK(q.hasData() && q.currentJobId() == 1, "cancel: job 1 still first");
+    CHECK(q.openNext() && q.currentJobId() == 1, "cancel: job 1 still first");
     std::string out = drain(q);
     CHECK(out == "J1J3", "cancel: remaining jobs intact and in order");
 
@@ -378,7 +398,7 @@ int main() {
     PrintQueue q2;
     q2.begin();
     spool(q2, 0, "MID", false);
-    CHECK(q2.hasData(), "cancel-mid: reader opened on job");
+    CHECK(q2.openNext(), "cancel-mid: reader opened on job");
     CHECK(!q2.removeJobById(q2.currentJobId()),
           "cancel-mid: job under the reader is refused");
     CHECK(q2.pendingCount() == 1, "cancel-mid: pending unchanged");
@@ -422,7 +442,7 @@ int main() {
     PrintQueue q;
     q.begin();
     spool(q, 0, "ABC", false);          // job 1 = "ABC"
-    CHECK(q.hasData(), "pushback: job ready");
+    CHECK(q.openNext(), "pushback: job ready (openNext)");
     int b1 = q.readByte();
     CHECK(b1 == 'A', "pushback: first read = A");
     q.pushback();
@@ -438,34 +458,48 @@ int main() {
     CHECK(q.readByte() == -1, "pushback: after EOF no byte is resurrected");
     // the honest use right after a successful read: C is held back and
     // replayed (printer busy retry) - already covered above with A
-    spool(q, 0, "XY", false);           // new job for a cross-boundary replay
-    CHECK(q.hasData(), "pushback: next job ready");
+    q.finishCurrent();
+    spool(q, 0, "XY", false);           // new job for a fresh replay
+    CHECK(q.openNext(), "pushback: next job ready (openNext)");
     int x1 = q.readByte();
     CHECK(x1 == 'X', "pushback: new job reads X");
     q.pushback();
     CHECK(q.readByte() == 'X', "pushback: replay across the boundary stays exact");
   }
 
-  // ---------- engine-cycle regression (2.4.5): time-slice must NOT complete ----------
+  // ---------- engine-cycle regression (2.4.5 discipline, 2.6.19 engine) ----
   // The 2.4.4 firmware drain stage declared a PWG job complete whenever the
-  // output ring was empty - including after a TIME-SLICE exit (n==512) with
-  // the input file far from EOF. The spool file was never removed, the engine
+  // output ring was empty - including after a TIME-SLICE exit with the
+  // input file far from EOF. The spool file was never removed, the engine
   // re-took the SAME job on the next pass and the "converting -> complete"
   // pair cycled forever (field log: 9115 cycles, q=1, печать навсегда).
-  // This replays the exact engine loop (byte-for-byte from processQueue())
-  // against the REAL queue + decoder and asserts the 2.4.5 discipline:
-  // completion ONLY at input EOF.
+  // 2.6.19: the loop itself is PrintEngine.h now - this test runs THE REAL
+  // ENGINE against the REAL queue + decoder with a scripted port and
+  // asserts the same 2.4.5 discipline: completion happens exactly ONCE and
+  // only when the input is fully drained.
   {
     lfsGlueFormat();
     LittleFS.begin(true);
     static std::vector<uint8_t> sinkOut;      // PCL bytes the "port" took
     sinkOut.clear();
-    auto sink = [](void*, uint8_t b) -> PwgToPcl::Sink {
-      sinkOut.push_back(b);
-      return PwgToPcl::Sink::OK;
-    };
-    // build a multi-slice PWG doc: >512 input bytes forces several n==512
-    // slice exits before EOF (each slice is the 2.4.4 trap)
+    struct SinkPort : PrintEngine::Port {
+      PrintEngine::PortResult writeBlock(const uint8_t* buf, size_t len,
+                                         uint32_t, size_t& done) override {
+        // a printer that takes 64 bytes per call then holds once in a
+        // while: exercises the done-prefix discipline (2.6.18) on the
+        // engine's RAW path and the pump budget on PWG
+        static int calls = 0;
+        size_t n = len < 64 ? len : 64;
+        if (++calls % 5 == 0) n = n > 1 ? n / 2 : n;   // half run, budget out
+        out.insert(out.end(), buf, buf + n);
+        done = n;
+        return n < len ? PrintEngine::PortResult::TIMEOUT
+                       : PrintEngine::PortResult::OK;
+      }
+      std::vector<uint8_t> out;
+    } port;
+    // build a multi-slice PWG doc: >512 input bytes forces several slice
+    // exits before EOF (each slice is the 2.4.4 trap)
     std::vector<uint8_t> doc;
     auto be32 = [&](std::vector<uint8_t>& v, uint32_t x) {
       v.push_back(x >> 24); v.push_back(x >> 16); v.push_back(x >> 8); v.push_back(x);
@@ -489,93 +523,50 @@ int main() {
     PrintQueue q;
     q.begin();
     CHECK(q.startJob(0), "engine cycle: writer opens");
-    q.write(0, doc.data(), doc.size());   // 2.4.12: chunked write is the
-                                           // only write path left (writeByte
-                                           // deleted from PrintQueue); the
-                                           // engine-cycle test feeds the
-                                           // document in ONE chunk, matching
-                                           // the raw-pump call shape
+    q.write(0, doc.data(), doc.size());
     q.markFormat(0, true);
     CHECK(q.endJob(0, false), "engine cycle: job finalized");
     size_t usedWithJob = q.usedBytes();      // fs usage WITH the spool file
     CHECK(doc.size() > 512 + PWG_HDR_SIZE, "engine cycle: doc forces several slices");
 
-    // ---- the engine loop, byte-for-byte from processQueue() (2.4.5) ----
+    // ---- the REAL engine against the real queue + decoder ----
     PwgToPcl pwg;
-    bool pwgActive = false, pwgFailed = false, inputEof = false;
-    uint32_t engineJobId = 0;
-    int enginePasses = 0, completes = 0;
-    enum class ES { IDLE, PRINTING } es = ES::IDLE;
-    auto engineSwitch = [&]() {
-      engineJobId = q.currentJobId();
-      if (q.currentJobIsPwg()) { pwg.begin(sink, nullptr); pwgActive = true; }
+    static std::vector<uint8_t> engineOut;
+    engineOut.clear();
+    // the decoder's batch sink = the port contract, installed ONCE (the
+    // 2.6.19 begin() keeps it across jobs; the engine re-arms the decoder
+    // per job through pwg.begin(nullptr, nullptr))
+    auto batchSink = [](void*, const uint8_t* buf, size_t len,
+                        size_t& done) -> PwgToPcl::Sink {
+      // take everything (a lab port with no busy spells; the engine's
+      // budget discipline is exercised by the RAW group in test_engine)
+      engineOut.insert(engineOut.end(), buf, buf + len);
+      done = len;
+      return PwgToPcl::Sink::OK;
     };
-    while (es != ES::IDLE || q.hasData()) {
+    pwg.setBatchOut(batchSink);
+    PrintEngine engine(q, pwg, port);
+    int enginePasses = 0, completes = 0, failures = 0;
+    for (;;) {
       enginePasses++;
       if (enginePasses > 200) break;            // hard cap: 2.4.4 cycled forever
-      if (es == ES::IDLE && q.hasData()) { es = ES::PRINTING; engineSwitch(); }
-      if (es != ES::PRINTING) break;
-      if (pwgFailed) { q.dropCurrent(); pwgFailed = false; pwgActive = false; es = ES::IDLE; continue; }
-      int n = 0;
-      inputEof = false;
-      while (n < 512 && q.hasData() && es == ES::PRINTING) {
-        if (q.currentJobId() != engineJobId) engineSwitch();
-        if (pwgActive) {
-          if (pwg.needsPump()) {
-            PwgToPcl::Feed pf = pwg.pump(PWG_PUMP_BUDGET_MS);
-            if (pf == PwgToPcl::Feed::HELD) break;
-            if (pf == PwgToPcl::Feed::FAIL) { pwgFailed = true; break; }
-            continue;
-          }
-          int b = q.readByte();
-          if (b < 0) { pwg.end(); inputEof = true; printf("[eof seen via readByte]\n"); break; }
-          PwgToPcl::Feed f = pwg.feed((uint8_t)b);
-          if (f == PwgToPcl::Feed::FAIL) { pwgFailed = true; break; }
-          if (f == PwgToPcl::Feed::HELD) break;
-          n++;
-          continue;
-        }
-      }
-      if (es != ES::PRINTING) continue;
-      // EOF fallback (mirrors the 2.4.5 firmware fix): hasData() false with
-      // the decoder still active means the reader closed+removed the file
-      // inside the loop's hasData() check - the input IS exhausted.
-      if (pwgActive && !inputEof && !q.hasData() && !pwg.needsPump()) inputEof = true;
-      // ---- 2.4.5 discipline: slice exit just returns; EOF drains ----
-      if (pwgActive && !inputEof) {
-        if (pwg.needsPump()) {
-          PwgToPcl::Feed pf = pwg.pump(PWG_PUMP_BUDGET_MS);
-          if (pf == PwgToPcl::Feed::FAIL) pwgFailed = true;
-        }
-        continue;
-      }
-      if (pwgActive && inputEof) {
-        for (;;) {
-          PwgToPcl::Feed pf = pwg.pump(PWG_PUMP_BUDGET_MS);
-          if (pf == PwgToPcl::Feed::FAIL) { pwgFailed = true; break; }
-          if (pf == PwgToPcl::Feed::HELD) continue;
-          if (pwg.needsPump()) continue;
-          break;
-        }
-        if (!pwgFailed) {
-          completes++;
-          pwgActive = false;
-          es = ES::IDLE;
-          continue;
-        }
-      }
+      PrintEngine::Step s = engine.step();
+      if (s == PrintEngine::Step::DONE) { completes++; continue; }
+      if (s == PrintEngine::Step::FAILED) { failures++; break; }
+      if (s == PrintEngine::Step::IDLE) break;
     }
-    CHECK(!pwgFailed, "engine cycle: no decode failure");
+    CHECK(failures == 0, "engine cycle: no decode failure");
     CHECK(completes == 1, "engine cycle: exactly ONE completion (2.4.4 cycled forever)");
     CHECK(enginePasses < 200, "engine cycle: terminates well under the cap");
     CHECK(q.pendingCount() == 0, "engine cycle: spool empty at the end");
     CHECK(q.usedBytes() < usedWithJob, "engine cycle: spool file actually removed");
-    // both pages printed + form feeds left the "port"
-    CHECK(sinkOut.size() > 0, "engine cycle: PCL reached the sink");
+    // both pages printed + form feeds left the "port" (through the
+    // decoder's sink - the engine wires the port INTO the decoder)
     int formFeeds = 0;
-    for (uint8_t b : sinkOut) if (b == 0x0c) formFeeds++;
+    for (uint8_t b : engineOut) if (b == 0x0c) formFeeds++;
     CHECK(formFeeds == 2, "engine cycle: 2 pages -> 2 form feeds");
   }
+
 
   // ---------- group 13: RAM-FIRST SPOOL (2.5.0) ----------
   // The flash ceiling (~115 KiB/s, measured: 1 MiB = 8.9 s of littlefs
@@ -843,8 +834,7 @@ int main() {
       spool(q, 0, "SECOND", false);
       spool(q, 0, "THIRD", false);
       CHECK(q.pendingCount() == 3, "ram-multi: three jobs pending");
-      std::string out;
-      while (q.hasData()) { int b = q.readByte(); if (b < 0) break; out.push_back((char)b); }
+      std::string out = drain(q);   // 2.6.19: openNext/readSpan discipline
       CHECK(out == "FIRSTSECONDTHIRD", "ram-multi: all three drain in order");
       free(stage);
     }

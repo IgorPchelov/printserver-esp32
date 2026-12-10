@@ -11,14 +11,33 @@
  *  - multi-file streams (one open File per client) kept, but with flush
  *    every 4 KB so a power cut loses at most the current job.
  *
- * 2.5.0: RAM-FIRST SPOOL. The receive path no longer waits on flash at
- * all - every job lands in a PSRAM buffer at memcpy speed and moves to
+ * 2.5.0: RAM-FIRST SPOOL. The receive path never waits on flash at
+ * all - every job lands in a PSRAM buffer at memcpy speed and moved to
  * LittleFS at endJob() (one sequential file write, off the receive
  * path). This is the fix for the field ceiling: writing littlefs
  * mid-transfer costs ~291 block erases per MiB = ~8.9 s of pure erase
  * time, a ~115 KiB/s cap that killed every ~1 MiB Android job as
  * "truncated transfer" while the phone's IPP client gave up on the
  * stalled TCP window.
+ *
+ * 2.6.19: RESIDENT JOBS. Up to 2.6.18 endJob() copied the whole job
+ * from the PSRAM stage to a flash file - the ONLY reason the reader
+ * could stay a plain file reader. Now a finalized job can stay RESIDENT
+ * (its stage+PSRAM tail are the whole home: zero flash writes at
+ * finalize, zero flash reads while it prints, the reader serves SPANS
+ * straight from PSRAM). Flash remains the home for the jobs that no
+ * longer fit PSRAM (spill + evict-on-pressure), and the reader gives
+ * both homes one API: readSpan() hands out a contiguous run of the
+ * CURRENT job - for a resident job a direct pointer into PSRAM, for a
+ * flash job a small read-ahead window. The engine consumes the run with
+ * consume(n) instead of per-byte available()/read() VFS calls (the
+ * 2.6.18 cost: three VFS calls per input byte, ~28 us/byte measured in
+ * the host bench - a 3 MB PWG job paid ~84 s of pure read ceremony).
+ * Job selection is made EXPLICIT: openNext() takes the oldest waiting
+ * job, hasData() only REPORTS (it never switches jobs by itself any
+ * more - the 2.6.18 engine could be moved to the next job mid-page by
+ * the while-loop condition, discarding the epilogue of the running job:
+ * field-visible as "the last page of the previous job never ejected").
  *
  * This file is part of a port of gianluca-nitti/printserver-esp8266 (GPLv3).
  */
@@ -33,18 +52,20 @@
 // the doubling caps a 6 MB job at ~5 reallocations total.
 #define TAIL_GRAN (256 * 1024)
 
-// 2.5.1: per-slot RAM spool size. 8 MB octal PSRAM on the N16R8 target,
-// 4 slots x 1792 KiB = 7 MiB staged concurrently, ~1 MiB left for the
-// Arduino PSRAM heap and the PWG->PCL converter. Field log 5 pushed the
-// envelope: the phone rendered the same 200 KiB photo into a 1 837 696 B
-// PWG raster (A4 300 dpi is a ~1.75 MiB bitmap before any header) - the
-// 2.5.0 1536 KiB stage would have REFUSED it honestly ("больше ОЗУ-
-// спула") even with PSRAM actually working. 1792 KiB x 4 covers every
-// raster seen so far with headroom; a job bigger than the stage is still
-// REFUSED up front with "Задание больше ОЗУ-спула" rather than
-// half-landing (the IPP client gets an honest server-error it can show,
-// the spool never mixes homes for one job). PSRAM absent: stageCap_ = 0
-// and the queue degrades to the 2.4.17 flash-direct spool, unchanged.
+// 2.6.19: how many jobs may stay RESIDENT after finalize. The stage slot
+// the job received in startJob() stays its home until it is PRINTED
+// (read through readSpan from PSRAM), evicted (a new job needs the PSRAM
+// more than an old resident needs to stay), or dropped (boot purge /
+// cancel / queue clear). With 2 slots resident, a second phone job
+// prints while the third receives - the field rhythm.
+#define RESIDENT_JOBS 2
+
+// 2.5.1: per-slot RAM spool size. 8 MB octal PSRAM on the N16R8 target.
+// 2.6.19: the budget math changed with resident jobs - a job keeps its
+// stage while it waits, so the ladder at begin() now reserves room for
+// the RECEIVE stages first (up to 4 x 1792 KiB while PSRAM allows) and
+// the resident capacity is whatever remains; jobs that do not fit as
+// residents finalize to flash exactly like 2.6.18 did.
 #define SPOOL_RAM_BYTES (size_t)(1792 * 1024)
 
 class PrintQueue {
@@ -59,6 +80,8 @@ public:
   // Finalize or discard. Returns true only if the job was actually stored:
   // cancelled, empty, or write-failed (flash filled mid-transfer) jobs are
   // removed - a truncated file must never print as a half page.
+  // 2.6.19: a finalized job with a live stage may now stay RESIDENT (no
+  // flash write at all); the return value means "stored" either way.
   bool endJob(int clientId, bool cancel);
   // canStore() walks LittleFS.usedBytes() - a full metadata walk over the
   // 8 MB slice (thousands of flash reads). The IPP Get-Printer-Attributes
@@ -94,7 +117,31 @@ public:
   // hardcoded 1 referenced a phantom /job/1 that could collide with a
   // genuinely spooled job #1 later.
   uint32_t jobId(int clientId) const;
-  bool hasData();                            // oldest complete job ready to print
+
+  // ---- 2.6.19: the READER CONTRACT (explicit, span-based) ----
+  // openNext(): take the OLDEST waiting job (resident or flash) as the
+  // current job. Returns false when nothing waits. The call is IDEMPOTENT
+  // while a job is being read: openNext() again keeps the current job
+  // (a rescan must not switch jobs mid-page; job switching is an explicit
+  // finish/drop by the engine). hasData() below only REPORTS.
+  bool openNext();
+  // True while the current job has unread bytes (or, with no current
+  // job, while some job waits). NEVER advances/switches the reader by
+  // itself (the 2.6.18 loop condition did exactly that, mid-page).
+  bool hasData();
+  // A contiguous run of the current job's bytes: for a RESIDENT job a
+  // direct pointer into its PSRAM stage/tail (length up to `want`), for a
+  // flash job a slice of the read-ahead window filled by ONE file-read.
+  // Returns 0 when the job is exhausted (engine then finishes it).
+  size_t readSpan(uint8_t*& p, size_t want);
+  // Consume the first n bytes of the last readSpan() run (0 <= n <= the
+  // returned length). Reading a new span before consuming the old one
+  // is legal (the unconsumed remainder is dropped) - the engine only
+  // consumes what the port actually took.
+  void consume(size_t n);
+  // ---- legacy per-byte surface, now BUILT ON the span reader (2.6.19):
+  // kept for cancel/pushback semantics and any small caller. The engine
+  // itself no longer uses it on the hot path.
   int  readByte();                           // -1 = EOF
   // Un-read the LAST byte readByte() returned (2.4.2): when the LPT write
   // is only deferred (printer busy, not dead), the print engine parks the
@@ -103,11 +150,18 @@ public:
   // deferred writeByteBudget() needs; a "dequeued and thrown away" byte
   // would reprint garbage.
   void pushback();                           // repeat the last read byte
+
+  // Finish the current job (engine completed it): release its bytes and
+  // its home (resident slot or flash file), advance to nothing. 2.6.18's
+  // hasData() did this silently inside the loop condition.
+  void finishCurrent();
   uint32_t currentJobId()  const { return curId; }
   // File size of the job being read (2.4.9): the denominator of the
   // "напечатано A из Б (N%)" progress. 0 while no reader is open.
+  // 2.6.19: works for resident jobs too (stage+tails sum, no file).
   size_t  currentJobSize() const;
   bool currentJobIsPwg()   const { return curIsPwg; }   // true = needs PWG->PCL conversion
+  bool currentJobResident() const { return resident_; } // 2.6.19: reading from PSRAM
   void dropCurrent();                         // delete job being read (error path)
   // Cancel-Job support: remove a WAITING job by spool id. Mid-print jobs
   // are refused (LPT has no pause/resume); unknown ids return false.
@@ -124,21 +178,20 @@ public:
     return i < JOB_HISTORY ? histIds[i] : 0;    // 0 = empty slot
   }
   size_t usedBytes() const;
-  // Spool PAYLOAD: the actual bytes of job files in /q (.tmp writers +
-  // .ok/.okw finalized), NOT the filesystem's own metadata floor. The web
-  // row used to show LittleFS.usedBytes() - a 16 KiB block-usage floor on
-  // an EMPTY box read as "занято 16 КБ" and confused the user ("зачем мне
-  // что-то высчитывать? логично писать 0"). Payload shows 0 when the box
+  // Spool PAYLOAD: the actual bytes of queued jobs (in PSRAM or flash),
+  // NOT the filesystem's own metadata floor. The web row used to show
+  // LittleFS.usedBytes() - a 16 KiB block-usage floor on an EMPTY box read
+  // as "занято 16 КБ" and confused the user. Payload shows 0 when the box
   // is idle - and exactly the bytes waiting in the queue otherwise.
   // (Directory walk on every panel render is fine: the panel re-renders at
-  // most every 3 s and /q holds at most a handful of files.)
+  // most every 3 s and /q holds at most a handful of files. 2.6.19: the
+  // walk is skipped entirely whenever any job is resident/staged - the
+  // RAM bookkeeping already knows the full sum then.)
   size_t payloadBytes() const;
   int pendingCount() const { return pending; }
   // 2.5.2 boot-watchtower gate: setRamSpoolAllowed(false) makes begin()
   // skip the PSRAM ladder even when psramFound() is true - the boot-loop
   // / verify-failed downgrade forces the proven flash-direct path.
-  // Default true; the .ino calls it BEFORE queue.begin() when the
-  // flight recorder flagged this boot (see printserver.ino bootWatch()).
   void setRamSpoolAllowed(bool ok) { ramSpoolAllowed_ = ok; }
   bool ramSpoolAllowed() const { return ramSpoolAllowed_; }
   // How many queued jobs (both flavours) the last begin() removed from /q
@@ -146,7 +199,9 @@ public:
   int purgedAtBoot() const { return purgedBoot; }
   // 2.6.7: LIVE queue purge for the panel's "Очистить очередь" button
   // (public; the boot purgeAll() below stays private to begin()).
-  // Closes open .tmp writers, removes every job file, recounts pending.
+  // Closes open .tmp writers, removes every job file and every resident
+  // job, recounts pending. The engine's CURRENT job is torn down by the
+  // caller (engineAbort) before/after calling this.
   int purgeQueue();
   // 2.5.1 diagnostic: RAM spool installed (PSRAM present and staged).
   bool ramSpoolActive() const { return stageCap_ > 0; }
@@ -158,21 +213,25 @@ public:
   // 2.6.14: slots report the BUDGET (how many jobs may hold a stage at
   // once), not the live count - the banner's "x N слота" describes what
   // jobs can get, and stages are grabbed lazily now.
+  // 2.6.19: the budget covers receive stages AND resident jobs - a
+  // finalized job keeps the slot it grabbed, so stageSlots_ is the
+  // ceiling on (receiving + resident) PSRAM homes at once.
   int   ramSpoolSlots() const { return stageSlots_; }
+  // 2.6.19: how many finalized jobs are resident right now (diagnostics
+  // + host tests; the boot banner says "x N слота (M живут в ОЗУ)").
+  int   residentCount() const;
   // ---- test hook: install a RAM stage as if PSRAM were present ----
   // Host tests cannot ps_malloc real PSRAM; this hands the queue a malloc'd
   // buffer per slot (or nullptr for "no stage on this slot") and the stage
-  // capacity, exactly the state a job's startJob() builds on a PSRAM box
-  // (2.6.14: lazily - begin() allocates nothing, the test sets the budget
-  // and startJob-style installs happen through this hook). The queue
-  // never owns these buffers on the host (the test frees them).
+  // capacity, exactly the state a job's startJob() builds on a PSRAM box.
+  // The queue never owns these buffers on the host (the test frees them).
   void testInstallStage(int slot, uint8_t* buf, size_t cap) {
     if (slot < 0 || slot >= MAX_CONCURRENT_JOBS) return;
     stageBuf_[slot] = buf;
     stageCap_ = buf ? cap : 0;
     // host tests OWN this buffer (the test frees it): not queue-owned
     stageOwned_[slot] = false;
-    if (buf) { stageSlots_ = MAX_CONCURRENT_JOBS; if (!stageLive_) stageLive_++; }   // host: the budget mirrors the install
+    if (buf) { stageSlots_ = MAX_CONCURRENT_JOBS; }   // host: the budget mirrors the install
   }
   // 2.6.13: cap the PSRAM tail's growth for the exhaustion test (0 =
   // device mode, ceiling = live getFreePsram()).
@@ -196,13 +255,25 @@ private:
   bool     writerIsPwg[MAX_CONCURRENT_JOBS] = {false};
   bool     writerFailed_[MAX_CONCURRENT_JOBS] = {false}; // a write didn't fit
   bool     ramRefused_[MAX_CONCURRENT_JOBS] = {false};  // 2.5.0: > stage capacity
-  File reader;
+  // ---- the reader (2.6.19: one current job, two possible homes) ----
+  File reader;                    // flash home of the current job (closed when resident)
+  uint32_t curId = 0;             // spool id of the current job (0 = none)
+  bool curIsPwg = false;
+  bool bestIsPwg = false;
+  bool resident_ = false;          // current job lives in PSRAM (stage+tails)
+  int  curSlot_ = -1;              // resident home: the writer slot it came from
+  // resident read position: [stage][PSRAM tail] walk
+  size_t resOff_ = 0;              // consumed bytes of the resident job
+  // flash read-ahead window (2.6.19): one File::read per span, not per byte
+  uint8_t win_[128];
+  size_t winLen_ = 0;              // bytes in the window
+  size_t winBase_ = 0;             // window start = resOff_ when filled
   uint8_t pbByte = 0;        // pushback() slot: byte to re-read when armed
   bool pbValid = false;      // pushback armed (set by pushback, eaten by read)
   bool pbFresh = false;      // last readByte() returned a real byte
-  uint32_t curId = 0;
-  bool curIsPwg = false;
-  bool bestIsPwg = false;
+  // the span the engine currently holds (readSpan/consume bookkeeping)
+  const uint8_t* span_ = nullptr;
+  size_t   spanLen_ = 0;
   uint32_t nextId = 1;
   int pending = 0;
   int purgedBoot = 0;        // jobs begin() removed this boot (see purgedAtBoot())
@@ -217,11 +288,10 @@ private:
   uint32_t freeBytesCheckedAt_ = 0;
   // ---- 2.5.0 RAM-FIRST SPOOL ----
   // Receive side: stageBuf_[slot] holds the whole in-flight job in PSRAM
-  // (memcpy speed, zero flash waits). endJob() flushes the buffer to a
-  // .tmp file and renames - one sequential flash write AFTER the client
-  // is already answered, so erase latency can never stall the transfer.
-  // Read side is UNCHANGED 2.4.17 code: reader/pushback over the finalized
-  // file. One home per job, no stage/file mixing, no dual bookkeeping.
+  // (memcpy speed, zero flash waits). endJob() either keeps it RESIDENT
+  // (2.6.19: the finalized job keeps this stage as its home until it is
+  // printed/evicted) or serializes [stage][PSRAM tail][flash tail] into
+  // one sequential .tmp file exactly like 2.6.18.
   // nullptr stage = no PSRAM on that slot: flash-direct spool (2.4.17).
   uint8_t* stageBuf_[MAX_CONCURRENT_JOBS] = {nullptr, nullptr, nullptr, nullptr};
   size_t   stageLen_[MAX_CONCURRENT_JOBS] = {0, 0, 0, 0};
@@ -229,6 +299,8 @@ private:
   // 2.6.14 lazy stages: budget from begin(), grabbed per job in startJob(),
   // returned in endJob()/purgeQueue(). stageSlots_ = how many jobs may hold
   // a stage simultaneously; stageLive_ = how many do right now.
+  // 2.6.19: "holding a stage" includes RESIDENT finalized jobs - the slot
+  // is not free until the job is printed, evicted or dropped.
   int      stageSlots_ = 0;
   int      stageLive_ = 0;
   // 2.6.14: who owns a slot's stage buffer. startJob()'s lazy grab owns it
@@ -237,40 +309,39 @@ private:
   // freed by the queue - freeing test-owned memory was the host suite's
   // "double free or corruption" after 2.6.14 made releaseStage live.
   bool     stageOwned_[MAX_CONCURRENT_JOBS] = {false, false, false, false};
-  // release a slot's lazy stage back to the PSRAM pool (no-op if none)
-  void     releaseStage(int clientId) {
-    if (clientId < 0 || clientId >= MAX_CONCURRENT_JOBS) return;
-    if (!stageBuf_[clientId]) return;
-    if (stageOwned_[clientId]) free(stageBuf_[clientId]);
-    stageBuf_[clientId] = nullptr;
-    stageOwned_[clientId] = false;
+  // release a slot's stage (the job behind it is gone): frees PSRAM when
+  // queue-owned, always clears the bookkeeping
+  void     releaseStage(int slot) {
+    if (slot < 0 || slot >= MAX_CONCURRENT_JOBS) return;
+    if (!stageBuf_[slot]) return;
+    if (stageOwned_[slot]) free(stageBuf_[slot]);
+    stageBuf_[slot] = nullptr;
+    stageOwned_[slot] = false;
+    stageLen_[slot] = 0;
     if (stageLive_ > 0) stageLive_--;
   }
   bool     ramHealthy_ = true;              // 2.5.3: stages held the pattern
   char     ramTestFail_[56] = {0};          // 2.5.3: slot/off/want/got evidence
-  // ---- 2.6.13 PSRAM TAIL (replaces the 2.6.0 flash spill) ----
+  // ---- 2.6.13 PSRAM TAIL ----
   // A job bigger than the stage keeps its overflow in a PSRAM block that
   // grows by doubling (min 256 KiB), one per slot, freed at finalize/
-  // discard. The receive path NEVER writes flash; endJob() serializes
-  // [stage][tail] into one sequential file. On the device the block is
-  // expected to live in PSRAM (ps_realloc); host tests install it through
-  // the same tailAlloc() hook with plain realloc so the contract is
-  // pinned without PSRAM.
+  // discard. The receive path NEVER writes flash; a finalized RESIDENT
+  // job reads its tail back through the same pointer (2.6.19).
   size_t   tailTestCap_ = 0;
   uint8_t* tailBuf_[MAX_CONCURRENT_JOBS] = {nullptr, nullptr, nullptr, nullptr};
   size_t   tailLen_[MAX_CONCURRENT_JOBS] = {0, 0, 0, 0};
   size_t   tailCap_[MAX_CONCURRENT_JOBS] = {0, 0, 0, 0};
-  // ---- 2.6.15 FLASH TAIL (the hybrid's last resort) ----
+  // ---- 2.6.15 FLASH TAIL ----
   // When the PSRAM tail cannot grow any more, the overflow lands in a
   // flash .tail file OPENED AT THE SPILL POINT and appended to since -
   // never re-sequenced, never copied at finalize. endJob() writes ONE
-  // sequential .tmp in order [stage][PSRAM tail][flash tail] by
-  // streaming the flash tail back through a 4 KiB window - the same
-  // single-finalize-file contract 2.6.13 introduced, so the 2.6.12
-  // crash shape (three simultaneous copies) cannot return. Free space
-  // is guarded by the SAME accounting cache + 2x WRITE_HEADROOM floor
-  // as the flash-direct writer; a full flash refuses the chunk and
-  // latches writerFailed_ exactly like flash-direct.
+  // sequential .tmp in order [stage][PSRAM tail][flash tail] by streaming
+  // the flash tail back through a 4 KiB window - the same single-finalize-
+  // file contract 2.6.13 introduced. Free space is guarded by the SAME
+  // accounting cache + 2x WRITE_HEADROOM floor as the flash-direct
+  // writer; a full flash refuses the chunk and latches writerFailed_
+  // exactly like flash-direct. A job with a flash tail CANNOT stay
+  // resident (part of it is on flash) - it finalizes to flash like 2.6.18.
   File     tailFile_[MAX_CONCURRENT_JOBS] = {};   // open flash tail, or closed
   size_t   tailFileBytes_[MAX_CONCURRENT_JOBS] = {0, 0, 0, 0};   // bytes in it
   size_t   tailFileSpilledAt_[MAX_CONCURRENT_JOBS] = {0, 0, 0, 0};  // PSRAM-tail bytes when the spill began (log + capacity math)
@@ -279,6 +350,44 @@ private:
   // honest refusal). chunk/len are copied in on success.
   uint8_t* tailAlloc(uint8_t* cur, size_t len, size_t& cap,
                      const uint8_t* chunk, size_t chunkLen);
+  // 2.6.19: count finalized jobs that still hold their stage (= resident)
+  int      countResident_() const {
+    int n = 0;
+    for (int i = 0; i < MAX_CONCURRENT_JOBS; i++)
+      if (stageBuf_[i] && finalized_[i]) n++;
+    return n;
+  }
+  // 2.6.19: a slot's job is FINALIZED (waiting as pending, not receiving).
+  // Receiving slots hold stageLen_ bytes but their job is not pending yet;
+  // resident slots are finalized AND still own the stage.
+  bool     finalized_[MAX_CONCURRENT_JOBS] = {false, false, false, false};
+  // 2.6.19: evict the OLDEST resident job (write it to flash, free its
+  // stage) when a new endJob wants to go resident but the resident cap
+  // (RESIDENT_JOBS) is full. Returns true when room was made (or existed).
+  bool     evictOldestResident_();
+  // 2.6.19: write one resident job's bytes [stage][PSRAM tail] to its
+  // flash file and release the stage (the eviction path; also the
+  // finalize fallback when a job cannot stay resident). Returns false
+  // only when flash refused the write (job keeps its home - the caller
+  // may retry later; nothing is lost).
+  bool     residentToFlash_(int slot);
+  // 2.6.19: append a flash-spilled job's tails [stage][PSRAM tail][flash
+  // tail] to its OPEN .tmp writer (the flash-direct + spill case; one
+  // file, one order, no scratch copies). Returns false when flash refused
+  // mid-write (the caller discards honestly).
+  bool     residentToFlashAppend_(int clientId);
+  // 2.6.19: close the current reader WITHOUT removing the job (used when
+  // the engine finishes a job: the pending job is spent and its home is
+  // released right here, so this doubles as the cleanup).
+  void     closeReader_() {
+    reader.close();
+    reader = File();
+    if (resident_) releaseStage(curSlot_);
+    resident_ = false;
+    curSlot_ = -1;
+    resOff_ = 0;
+    winLen_ = 0;
+  }
   // 2.6.1 canStore() cache (see the comment there): verdict + stamp.
   bool     canStore_ = true;
   uint32_t canStoreAt_ = 0;

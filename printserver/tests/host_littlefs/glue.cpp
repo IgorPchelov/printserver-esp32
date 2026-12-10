@@ -4,6 +4,8 @@
 #include <cstring>
 
 lfs_t g_lfs;
+// 2.6.19: VFS read counter for the engine perf test (File::read bumps it)
+size_t g_hostFileReads = 0;
 FSClass LittleFS;
 
 static uint8_t g_flash[FSClass::BLOCKS * FSClass::BLOCK_SIZE];

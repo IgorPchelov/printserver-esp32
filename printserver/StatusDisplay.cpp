@@ -133,16 +133,18 @@ static uint8_t statusClass(LptStatus s) {
 #define OLED_FORCED_REFRESH_MS 2000
 
 void StatusDisplay::setPrinterStatus(LptStatus s) {
-  // 2.6.18: compare by RENDERED CLASS, not by raw enum - see statusClass().
-  static LptStatus lastClassAs = LptStatus::UNKNOWN;
-  LptStatus cls = (LptStatus)statusClass(s);
-  if (cls != lastClassAs || printerStatus != s) {
-    // the wording may depend on the exact status inside one class (BUSY vs
-    // ONLINE does not, but OFFLINE vs UNKNOWN renders slightly different
-    // text), so keep printerStatus itself honest for render():
-    printerStatus = s;
-    lastClassAs = cls;
-    dirty = true;
+  // 2.6.19 (fix of the 2.6.18 attempt): compare by RENDERED CLASS only.
+  // The 2.6.18 filter never worked - it also compared the raw enum
+  // (`|| printerStatus != s`), so every ONLINE<->BUSY flap still set
+  // dirty and the throttle was bypassed exactly as before. printerStatus
+  // itself is updated silently inside one class: render() picks the
+  // wording (ONLINE/BUSY both render the working frame), and the
+  // next-drawn frame reflects it without a redraw STORM.
+  uint8_t cls = statusClass(s);
+  printerStatus = s;                          // always honest for render()
+  if (cls != lastStatusClass_) {
+    lastStatusClass_ = cls;
+    dirty = true;                             // the visible class changed
   }
 }
 

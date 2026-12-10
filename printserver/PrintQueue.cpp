@@ -6,8 +6,6 @@
 // logf lives in printserver.ino (the ESP build); the host test harness
 // builds PrintQueue.cpp WITHOUT the .ino and needs the prototype. The
 // stub Arduino.h in host_syntax provides the same forward declaration.
-// 2.6.9: PrintQueue::write() now logs the spool-full refusal with the
-// measured numbers, so this prototype moved here from "hope it compiles".
 void logf(const char* fmt, ...);
 
 String PrintQueue::jobPath(uint32_t id, bool finalized) const {
@@ -116,6 +114,8 @@ void PrintQueue::begin() {
   // returning 0 while psramFound() is true happens on cores where the
   // heap accounting lags - the ladder handles that too (0 stages).
   stageCap_ = 0;
+  stageLive_ = 0;
+  for (int i = 0; i < MAX_CONCURRENT_JOBS; i++) finalized_[i] = false;
   // 2.5.2 gate: the boot watchtower (printserver.ino bootWatch()) may
   // have flagged this boot - a reboot streak or a failed PSRAM pattern
   // verify. Then skip the ladder entirely: psramFound() stays true but
@@ -132,6 +132,9 @@ void PrintQueue::begin() {
   // four small jobs still get their 4 stages. The uniform-slot contract
   // of 2.5.0 is retired: slots differ (some have a live stage, some
   // flash-direct), exactly what the capacity math demands.
+  // 2.6.19: the same budget now also covers RESIDENT finalized jobs (a
+  // printed-later job keeps its stage), so the ladder leaves tail room
+  // as before - resident slots are just longer-lived stage holders.
   if (psramFound() && ramSpoolAllowed_) {
     const size_t psTotal = (size_t)ESP.getPsramSize();
     // stage count: leave at least TAIL_GRAN of headroom for the first
@@ -178,17 +181,17 @@ void PrintQueue::purgeAll() {
 // .tmp writer first (a JetDirect slot mid-spool would otherwise keep
 // writing into a removed file), then reuse the purgeAll() walk, then
 // rebuild the counters (pending recount + nextId advance). The caller
-// gates it on engState (never during PRINTING/RECEIVING).
+// gates it on engState (never during PRINTING/RECEIVING) and tears the
+// engine's current job down around it (engineAbort in the .ino).
 int PrintQueue::purgeQueue() {
   for (int i = 0; i < MAX_CONCURRENT_JOBS; i++) {
     if (writers[i]) { writers[i].close(); writers[i] = File(); }
     writerFailed_[i] = false;
     ramRefused_[i] = false;
     stageLen_[i] = 0;               // any staged bytes die with the job
+    finalized_[i] = false;           // 2.6.19: no resident jobs survive a purge
     releaseStage(i);                // 2.6.14: lazy stages all back to the pool
-    // 2.6.13: any PSRAM tail dies with it (a live-receive tail is
-    // impossible here - the panel gates the purge on idle - but a
-    // half-discarded one must not leak its PSRAM).
+    // 2.6.13: any PSRAM tail dies with it
     if (tailBuf_[i]) { free(tailBuf_[i]); tailBuf_[i] = nullptr; }
     tailLen_[i] = 0;
     tailCap_[i] = 0;
@@ -198,6 +201,23 @@ int PrintQueue::purgeQueue() {
     if (tailFile_[i]) { tailFile_[i].close(); tailFile_[i] = File(); }
     tailFileBytes_[i] = 0;
     tailFileSpilledAt_[i] = 0;
+  }
+  // 2.6.19: the ENGINE's current job dies with the purge too (the .ino
+  // calls this from the queue-clear flow around engineAbort, which has
+  // already stopped the feed; this makes the queue consistent even if a
+  // future caller forgets): release the resident home / flash file.
+  if (curId) {
+    if (resident_) {
+      // a resident current job: release its slot home, remove no file
+      // (there is none) - but its registry state says it is gone
+      closeReader_();
+    } else if (reader) {
+      // a flash current job: remove its file
+      LittleFS.remove(jobPath(curId, true) + (curIsPwg ? "w" : ""));
+      closeReader_();
+    }
+    if (pending > 0) pending--;
+    curId = 0;
   }
   int before = pending;
   purgeAll();                        // shared walk: removes files, advances nextId
@@ -219,6 +239,12 @@ void PrintQueue::rescan() {
     if (n.endsWith(".ok") || n.endsWith(".okw")) pending++;   // both flavours
   }
   dir.close();
+  // 2.6.19: resident jobs are pending too - the directory walk cannot
+  // see them. (Boot purge removed everything, so rescan() runs with all
+  // finalized_ false here; the recount after purgeQueue() and the runtime
+  // pending-- bookkeeping in endJob/finishCurrent keep this honest for
+  // the rest of the session.)
+  pending += countResident_();
 }
 
 bool PrintQueue::canStore() {
@@ -258,7 +284,7 @@ bool PrintQueue::canStore() {
 // lfs_fs_size()*block_size - a METADATA-block count that does not map
 // to "bytes of file data on disk", and on a big single .tmp its growth
 // does not track the payload at all. Replace the metadata count with
-// SPLOAT-LEVEL accounting: total - (sum of job FILE lengths + every
+// FILE-LEVEL accounting: total - (sum of job FILE lengths + every
 // open writer's bytes). File storage is what the spool actually
 // consumes (a 6 MB .tmp occupies ~6 MB of blocks regardless of how
 // many metadata pairs back it), so the headroom verdict now tracks the
@@ -271,7 +297,7 @@ size_t PrintQueue::freeBytes() const {
   bool anyOpenWriter = false;
   for (int i = 0; i < MAX_CONCURRENT_JOBS; i++) {
     if (writers[i]) { used += writerBytes[i]; anyOpenWriter = true; }  // in-flight .tmp payload
-    else if (stageBuf_[i]) used += stageLen_[i] + tailLen_[i] + tailFileBytes_[i];  // 2.6.13 stage+tail; 2.6.15 flash tail (lands on flash as part of the finalize file)
+    else if (stageBuf_[i]) used += stageLen_[i] + tailLen_[i];  // staged/resident RAM payload (a resident job's flash tail is its .tail file, counted by the walk below)
   }
   bool anyOpenTail = false;
   for (int i = 0; i < MAX_CONCURRENT_JOBS; i++)
@@ -300,12 +326,25 @@ size_t PrintQueue::freeBytes() const {
 
 bool PrintQueue::startJob(int clientId) {
   if (clientId < 0 || clientId >= MAX_CONCURRENT_JOBS) return false;
+  // 2.6.19 (host-test catch, the ram-multi group): a slot whose previous
+  // job stayed RESIDENT must first WRITE THAT JOB OUT to flash - a new
+  // startJob on the same slot overwrites the bookkeeping (writerIds,
+  // stageLen), and the resident job's bytes would be lost with it. The
+  // write is the same eviction residentToFlash_() performs; flash
+  // refusal honestly fails the startJob (the caller retries later -
+  // the waiting job is not lost).
+  if (stageBuf_[clientId] && finalized_[clientId] && writerIds[clientId]) {
+    if (!residentToFlash_(clientId)) return false;
+    releaseStage(clientId);
+    finalized_[clientId] = false;
+  }
   if (writers[clientId]) writers[clientId].close();
   writerIds[clientId] = nextId;
   writerBytes[clientId] = 0;
   stageLen_[clientId] = 0;                    // 2.5.0: fresh RAM stage
   writerFailed_[clientId] = false;
   ramRefused_[clientId] = false;
+  finalized_[clientId] = false;               // 2.6.19: receiving, not finalized
   // 2.6.13: a leftover tail from an aborted previous job on this slot
   // must not leak into the new one (endJob frees it, but a caller that
   // restarts a slot without endJob would have carried the bytes).
@@ -332,6 +371,9 @@ bool PrintQueue::startJob(int clientId) {
   // stage returns to the pool at endJob. Consequence for capacity: the
   // PSRAM a small job does not need stays free for another job's tail -
   // the 2.6.13 regression took all 4 stages up front and starved tails.
+  // 2.6.19: the budget is shared with RESIDENT jobs (a finalized job that
+  // keeps its stage while it waits). A full budget is NOT a failure: the
+  // slot runs flash-direct, the 2.4.17 contract.
   if (stageCap_ && !stageBuf_[clientId] && stageLive_ < stageSlots_) {
     stageBuf_[clientId] = (uint8_t*)ps_malloc(stageCap_);
     if (stageBuf_[clientId]) { stageLive_++; stageOwned_[clientId] = true; }
@@ -421,9 +463,9 @@ void PrintQueue::write(int clientId, const uint8_t* buf, size_t len) {
   // the tail in PSRAM there is NO mid-receive flash write at all, no
   // re-sequencing dance, no littlefs in the crash path: the job serializes
   // [stage][tail] straight into ONE sequential file at finalize. PSRAM
-  // budget: 8 MiB total - 4 stages x 1792 KiB - WiFi/BT leftovers; the
-  // tail allocator (tailAlloc() below) refuses honestly when PSRAM is
-  // exhausted, and the IPP/raw callers answer with the real reason.
+  // budget: 8 MiB total - stages - WiFi/BT leftovers; the tail allocator
+  // (tailAlloc() below) refuses honestly when PSRAM is exhausted, and
+  // the IPP/raw callers answer with the real reason.
   if (stageBuf_[clientId]) {
     size_t room = stageCap_ - stageLen_[clientId];
     if (len > room) {
@@ -585,11 +627,99 @@ void PrintQueue::write(int clientId, const uint8_t* buf, size_t len) {
   if (writerBytes[clientId] % (32UL * 1024UL) < len) writers[clientId].flush();
 }
 
-// Returns true only if the job was finalized into the queue (renamed to
-// .ok/.okw and counted in pending()). A job whose writes failed anywhere
-// (flash filled mid-transfer, RAM spool overflow) is DISCARDED: finalizing
-// it would print half a page while telling the client "OK" (IPP handlers
-// use the return value to answer honestly with 0x0503 instead).
+// 2.6.19: serialize one slot's RAM bytes [stage][PSRAM tail] (and stream
+// its flash tail in at the right place) into the finalized .tmp file, then
+// rename to .ok/.okw. Returns false when flash refused mid-write (caller
+// treats it as "cannot live on flash" - the job keeps its RAM home when it
+// has one, or is discarded when it does not).
+bool PrintQueue::residentToFlash_(int slot) {
+  uint32_t id = writerIds[slot];
+  String tmp = jobPath(id, false);
+  File f = LittleFS.open(tmp, "w");
+  if (!f) return false;
+  bool ok = true;
+  size_t off = 0;
+  while (ok && off < stageLen_[slot]) {
+    size_t chunk = stageLen_[slot] - off;
+    if (chunk > 4096) chunk = 4096;
+    size_t w = f.write(stageBuf_[slot] + off, chunk);
+    if (w != chunk) { ok = false; break; }
+    off += chunk;
+  }
+  size_t toff = 0;
+  while (ok && toff < tailLen_[slot]) {
+    size_t chunk = tailLen_[slot] - toff;
+    if (chunk > 4096) chunk = 4096;
+    size_t w = f.write(tailBuf_[slot] + toff, chunk);
+    if (w != chunk) { ok = false; break; }
+    toff += chunk;
+  }
+  // 2.6.15: close the flash tail BEFORE streaming it back; append its
+  // bytes AFTER the PSRAM tail - one .tmp, order [stage][PSRAM][flash],
+  // a single sequential finalize write from the flash's viewpoint.
+  if (ok && tailFile_[slot]) {
+    tailFile_[slot].close();
+    File tf = LittleFS.open(jobPath(id, false) + String(".tail"), "r");
+    if (!tf) ok = false;
+    uint8_t window[512];
+    while (ok && tf.available() > 0) {
+      size_t n = tf.read(window, sizeof(window));
+      if (!n) break;
+      size_t w = f.write(window, n);
+      if (w != n) { ok = false; break; }
+    }
+    tf.close();
+  }
+  f.close();
+  if (!ok) {
+    LittleFS.remove(tmp);
+    return false;
+  }
+  LittleFS.rename(tmp, jobPath(id, true) + (writerIsPwg[slot] ? "w" : ""));
+  // the .tail is consumed either way (finalize streamed it)
+  {
+    String tailPath = jobPath(id, false) + String(".tail");
+    if (LittleFS.exists(tailPath)) LittleFS.remove(tailPath);
+  }
+  tailFile_[slot] = File();
+  if (tailBuf_[slot]) { free(tailBuf_[slot]); tailBuf_[slot] = nullptr; }
+  tailLen_[slot] = 0;
+  tailCap_[slot] = 0;
+  tailFileBytes_[slot] = 0;
+  tailFileSpilledAt_[slot] = 0;
+  return true;
+}
+
+// 2.6.19: make room for one more resident job. The OLDEST resident is
+// written out to flash (it has waited the longest; the newest resident is
+// the one the engine will likely take first). Returns true when the
+// resident count is (or now is) under the cap.
+bool PrintQueue::evictOldestResident_() {
+  if (countResident_() < RESIDENT_JOBS) return true;
+  int oldest = -1;
+  uint32_t oldestId = 0;
+  for (int i = 0; i < MAX_CONCURRENT_JOBS; i++) {
+    if (stageBuf_[i] && finalized_[i] && writerIds[i] &&
+        (oldest < 0 || writerIds[i] < oldestId)) {
+      oldest = i; oldestId = writerIds[i];
+    }
+  }
+  if (oldest < 0) return true;   // nothing to evict (should not happen)
+  // the engine is READING this resident job right now? then do NOT touch
+  // its home - the eviction is refused honestly (the caller finalizes to
+  // flash instead; reading continues from the file, nothing is lost).
+  if (resident_ && curSlot_ == oldest) return false;
+  if (!residentToFlash_(oldest)) return false;   // flash refused: no room made
+  releaseStage(oldest);
+  finalized_[oldest] = false;
+  return true;
+}
+
+// Returns true only if the job was finalized into the queue (resident or
+// flash). A job whose writes failed anywhere (flash filled mid-transfer,
+// RAM spool overflow) is DISCARDED: finalizing it would print half a page
+// while telling the client "OK" (IPP handlers use the return value to
+// answer honestly with 0x0503 instead).
 bool PrintQueue::endJob(int clientId, bool cancel) {
   if (clientId < 0 || clientId >= MAX_CONCURRENT_JOBS) return false;
   uint32_t id = writerIds[clientId];
@@ -604,6 +734,7 @@ bool PrintQueue::endJob(int clientId, bool cancel) {
     if (writers[clientId]) { writers[clientId].close(); writers[clientId] = File(); }
     LittleFS.remove(tmp);
     stageLen_[clientId] = 0;
+    finalized_[clientId] = false;
     // 2.6.13: a PSRAM-tailed job releases its tail with the discard.
     if (tailBuf_[clientId]) { free(tailBuf_[clientId]); tailBuf_[clientId] = nullptr; }
     tailLen_[clientId] = 0;
@@ -617,102 +748,95 @@ bool PrintQueue::endJob(int clientId, bool cancel) {
     tailFileBytes_[clientId] = 0;
     tailFileSpilledAt_[clientId] = 0;
     releaseStage(clientId);      // 2.6.14: lazy stage back to the pool
-  } else {
-    // finalize. RAM-staged job: ONE sequential flash write now - the
-    // client has already been answered, erase latency is off the
-    // transfer path for good. Headroom-guarded like any other write; a
-    // flush failure (flash genuinely full) discards honestly instead of
-    // finalizing a half file.
-    if (writers[clientId]) {
-      // flash-direct job (no PSRAM): the .tmp writer already holds every
-      // byte. (2.6.13: the SPILLED case no longer exists - spill tails
-      // live in PSRAM and take the branch below.)
-      // 2.6.1 fix (host-test catch): close the .tmp writer BEFORE the
-      // rename - littlefs (and the host shim verbatim) refuses renaming
-      // an OPEN file, so rename-then-close left the job invisible to
-      // hasData() (pending=1, no .ok file) - the flash-direct path
-      // regressed.
-      writers[clientId].close(); writers[clientId] = File();
-      LittleFS.rename(tmp, jobPath(id, true) + (writerIsPwg[clientId] ? "w" : ""));
+  } else if (stageBuf_[clientId] && !tailFile_[clientId]) {
+    // 2.6.19: a pure-PSRAM job (stage [+ PSRAM tail]) may stay RESIDENT:
+    // its home is the stage it already holds, no flash write at all. The
+    // slot stays occupied (stageLive_ unchanged) until the job is printed,
+    // evicted (a newer job needs the PSRAM more), or dropped. Resident
+    // capacity is bounded (RESIDENT_JOBS) so a long printing queue cannot
+    // starve the receive path; a job that cannot stay resident serializes
+    // to flash through the same single-pass write as 2.6.18.
+    bool stayResident =
+        countResident_() < RESIDENT_JOBS || evictOldestResident_();
+    if (stayResident) {
+      // the .tmp the flash-direct path would have opened was never
+      // created; the "file" for this job is its stage bookkeeping.
+      writers[clientId] = File();          // never was open on this path
+      finalized_[clientId] = true;
       pending++;
       finalized = true;
       markJobState(id, 3);   // pending: waiting for the print engine
-      stageLen_[clientId] = 0;             // stage free for the next job
-      releaseStage(clientId);              // 2.6.14: flash-direct slot had no stage; no-op keeps the contract one-liner
-    } else if (stageBuf_[clientId] && (stageLen_[clientId] || tailBuf_[clientId])) {
-      // RAM job - pure stage (2.5.0) or stage+PSRAM tail (2.6.13): write
-      // the job to .tmp in ONE sequential pass, [stage bytes][tail bytes]
-      // in order, then rename. No re-sequencing scratch files, no second
-      // .tmp, no CTZ metadata churn while the tail grew - the flash sees
-      // exactly one file-sized sequential write and nothing else.
-      // (2.6.1 history: the 2.6.0 flash-spill design had to REORDER
-      // [tail][stage] into [stage][tail] through two scratch copies -
-      // that tripled flash footprint at finalize and is what filled the
-      // FS to literal-full at 5.97 MB and crashed lfs_alloc in the
-      // field. The PSRAM tail is appended AFTER the stage by write()
-      // itself, so the order is already right and no copy exists.)
-      File f = LittleFS.open(tmp, "w");
-      bool ok = (bool)f;
-      size_t off = 0;
-      while (ok && off < stageLen_[clientId]) {
-        size_t chunk = stageLen_[clientId] - off;
-        if (chunk > 4096) chunk = 4096;
-        size_t w = f.write(stageBuf_[clientId] + off, chunk);
-        if (w != chunk) { ok = false; break; }
-        off += chunk;
-      }
-      size_t toff = 0;
-      while (ok && toff < tailLen_[clientId]) {
-        size_t chunk = tailLen_[clientId] - toff;
-        if (chunk > 4096) chunk = 4096;
-        size_t w = f.write(tailBuf_[clientId] + toff, chunk);
-        if (w != chunk) { ok = false; break; }
-        toff += chunk;
-      }
-      // 2.6.15: close the flash tail BEFORE streaming it back (an open
-      // file reads fine, but the .tail must be removable afterwards and
-      // a close is required anyway); then append its bytes AFTER the
-      // PSRAM tail - one .tmp, one order [stage][PSRAM][flash], still
-      // a single sequential finalize write from the flash's viewpoint.
-      if (ok && tailFile_[clientId]) {
-        tailFile_[clientId].close();
-        File tf = LittleFS.open(jobPath(id, false) + String(".tail"), "r");
-        if (!tf) ok = false;
-        uint8_t window[512];
-        while (ok && tf.available() > 0) {
-          size_t n = tf.read(window, sizeof(window));
-          if (!n) break;
-          size_t w = f.write(window, n);
-          if (w != n) { ok = false; break; }
-        }
-        tf.close();
-      }
-      f.close();
-      if (ok) {
-        LittleFS.rename(tmp, jobPath(id, true) + (writerIsPwg[clientId] ? "w" : ""));
+    } else {
+      // cannot stay resident (eviction refused AND the cap is reached, or
+      // flash refused the eviction write): serialize to flash exactly
+      // like 2.6.18 - one sequential pass, [stage][tail] in order.
+      if (residentToFlash_(clientId)) {
         pending++;
         finalized = true;
-        markJobState(id, 3);   // pending: waiting for the print engine
+        markJobState(id, 3);
+        stageLen_[clientId] = 0;
+        releaseStage(clientId);
       } else {
-        // flash refused mid-flush: honest discard, no half page
+        // flash refused the finalize write: honest discard, no half page
+        stageLen_[clientId] = 0;
+        releaseStage(clientId);
+      }
+    }
+  } else if (writers[clientId]) {
+    // flash-direct job (no PSRAM): the .tmp writer already holds every
+    // byte. (2.6.13: the SPILLED case no longer exists - spill tails
+    // live in PSRAM and take the resident branch above, or a spilled-
+    // to-FLASH job lands here with its .tmp + .tail to re-serialize.)
+    // 2.6.1 fix (host-test catch): close the .tmp writer BEFORE the
+    // rename - littlefs (and the host shim verbatim) refuses renaming
+    // an OPEN file, so rename-then-close left the job invisible to
+    // openNext() (pending=1, no .ok file) - the flash-direct path
+    // regressed.
+    if (tailFile_[clientId] || tailBuf_[clientId]) {
+      // a flash-spilled job: append its tails to the open .tmp writer
+      // in order (PSRAM tail first, then the flash tail streamed back),
+      // then rename. One file, one order, no re-sequencing copies.
+      if (!residentToFlashAppend_(clientId)) {
+        // flash refused mid-append: honest discard
+        writers[clientId].close(); writers[clientId] = File();
         LittleFS.remove(tmp);
+        if (tailFile_[clientId]) {
+          tailFile_[clientId].close(); tailFile_[clientId] = File();
+          LittleFS.remove(jobPath(id, false) + String(".tail"));
+        }
+        if (tailBuf_[clientId]) { free(tailBuf_[clientId]); tailBuf_[clientId] = nullptr; }
+        tailLen_[clientId] = 0; tailCap_[clientId] = 0;
+        tailFileBytes_[clientId] = 0; tailFileSpilledAt_[clientId] = 0;
+        stageLen_[clientId] = 0;
+        releaseStage(clientId);
+        writerIsPwg[clientId] = false;
+        writerFailed_[clientId] = false;
+        ramRefused_[clientId] = false;
+        canStoreAt_ = 0;
+        return false;
       }
-      stageLen_[clientId] = 0;                 // stage free for the next job
-      releaseStage(clientId);                  // 2.6.14: lazy stage back to the pool
-      if (tailBuf_[clientId]) { free(tailBuf_[clientId]); tailBuf_[clientId] = nullptr; }
-      tailLen_[clientId] = 0;
-      tailCap_[clientId] = 0;
-      // 2.6.15: the .tail is consumed either way (finalize streamed it,
-      // discard drops it); the File handle is already closed above.
-      // 2.6.17: exists() first - a job that never spilled has no .tail,
-      // and remove() on it was the [E] vfs_api noise (report 26).
-      {
-        String tailPath = jobPath(id, false) + String(".tail");
-        if (LittleFS.exists(tailPath)) LittleFS.remove(tailPath);
-      }
-      tailFile_[clientId] = File();
-      tailFileBytes_[clientId] = 0;
-      tailFileSpilledAt_[clientId] = 0;
+    }
+    writers[clientId].close(); writers[clientId] = File();
+    LittleFS.rename(tmp, jobPath(id, true) + (writerIsPwg[clientId] ? "w" : ""));
+    pending++;
+    finalized = true;
+    markJobState(id, 3);   // pending: waiting for the print engine
+    stageLen_[clientId] = 0;             // stage free for the next job
+    releaseStage(clientId);              // 2.6.14: flash-direct slot had no stage; no-op keeps the contract one-liner
+  } else if (stageBuf_[clientId] && tailFile_[clientId]) {
+    // a job with a stage AND a flash tail (the 2.6.15 hybrid): it cannot
+    // stay resident (part of its bytes are on flash), so serialize
+    // [stage][PSRAM tail][flash tail] into one .tmp - the exact 2.6.18
+    // path, now through residentToFlash_().
+    if (residentToFlash_(clientId)) {
+      pending++;
+      finalized = true;
+      markJobState(id, 3);
+      stageLen_[clientId] = 0;
+      releaseStage(clientId);
+    } else {
+      stageLen_[clientId] = 0;
+      releaseStage(clientId);
     }
   }
   writerIsPwg[clientId] = false;
@@ -720,6 +844,55 @@ bool PrintQueue::endJob(int clientId, bool cancel) {
   ramRefused_[clientId] = false;
   canStoreAt_ = 0;   // 2.6.1: endJob changed the FS - canStore() re-walks
   return finalized;
+}
+
+// 2.6.19: append a flash-spilled job's tails to its OPEN .tmp writer
+// (order [PSRAM tail][flash tail] - the stage bytes are already in the
+// writer only in the flash-direct case; when a stage exists its bytes
+// go first). Returns false when flash refused.
+bool PrintQueue::residentToFlashAppend_(int clientId) {
+  uint32_t id = writerIds[clientId];
+  // stage bytes first (flash-spilled jobs hold their head in the stage)
+  size_t off = 0;
+  while (off < stageLen_[clientId]) {
+    size_t chunk = stageLen_[clientId] - off;
+    if (chunk > 4096) chunk = 4096;
+    size_t w = writers[clientId].write(stageBuf_[clientId] + off, chunk);
+    if (w != chunk) return false;
+    off += chunk;
+  }
+  size_t toff = 0;
+  while (toff < tailLen_[clientId]) {
+    size_t chunk = tailLen_[clientId] - toff;
+    if (chunk > 4096) chunk = 4096;
+    size_t w = writers[clientId].write(tailBuf_[clientId] + toff, chunk);
+    if (w != chunk) return false;
+    toff += chunk;
+  }
+  if (tailFile_[clientId]) {
+    tailFile_[clientId].close();
+    File tf = LittleFS.open(jobPath(id, false) + String(".tail"), "r");
+    if (!tf) return false;
+    uint8_t window[512];
+    while (tf.available() > 0) {
+      size_t n = tf.read(window, sizeof(window));
+      if (!n) break;
+      size_t w = writers[clientId].write(window, n);
+      if (w != n) { tf.close(); return false; }
+    }
+    tf.close();
+  }
+  {
+    String tailPath = jobPath(id, false) + String(".tail");
+    if (LittleFS.exists(tailPath)) LittleFS.remove(tailPath);
+  }
+  tailFile_[clientId] = File();
+  if (tailBuf_[clientId]) { free(tailBuf_[clientId]); tailBuf_[clientId] = nullptr; }
+  tailLen_[clientId] = 0;
+  tailCap_[clientId] = 0;
+  tailFileBytes_[clientId] = 0;
+  tailFileSpilledAt_[clientId] = 0;
+  return true;
 }
 
 // ---- job-state registry (Get-Job-Attributes; see PrintQueue.h) ----
@@ -742,62 +915,181 @@ uint8_t PrintQueue::jobStateOf(uint32_t id) const {
 uint32_t PrintQueue::jobId(int clientId) const {
   // 2.5.0: a RAM-staged job has no open flash writer - the id is live
   // while the slot holds the job (stage bytes or open writer).
+  // 2.6.19: a RESIDENT finalized job also reports its id (the slot is
+  // its home; the IPP Cancel-Job flow may target it).
   if (clientId < 0 || clientId >= MAX_CONCURRENT_JOBS) return 0;
-  if (stageBuf_[clientId] && !writers[clientId]) return writerIds[clientId];  // RAM receiving (incl. spilled)
+  if (stageBuf_[clientId] && !writers[clientId]) return writerIds[clientId];  // RAM receiving (incl. spilled) or resident
   if (writers[clientId]) return writerIds[clientId];
   return 0;
 }
 
-bool PrintQueue::hasData() {
-  if (reader && reader.available() > 0) return true;
-  if (reader) {
-    reader.close();
-    LittleFS.remove(jobPath(curId, true) + (curIsPwg ? "w" : ""));
-    pending--;
-    pbValid = pbFresh = false;    // job completed: no byte left to replay
-  }
-  // find lowest finalized id >= 1
-  uint32_t best = 0;
-  File dir = LittleFS.open(QUEUE_FILES_PREFIX);
-  if (dir && dir.isDirectory()) {
-    File f;
-    while ((f = dir.openNextFile())) {
-      String n = f.name();
-      f.close();
-      if (!n.startsWith("/")) n = String(QUEUE_FILES_PREFIX) + n;
-      bool pwg = n.endsWith(".okw");
-      if (!pwg && !n.endsWith(".ok")) continue;
-      uint32_t id = (uint32_t) n.substring(n.lastIndexOf('/') + 1, n.length() - (pwg ? 4 : 3)).toInt();
-      if (id && (best == 0 || id < best)) { best = id; bestIsPwg = pwg; }
+// ---- 2.6.19: the span READER ----
+
+// openNext(): take the oldest waiting job as the CURRENT job. Resident
+// jobs and flash files compete by spool id (the arrival order). A job
+// being read is NEVER re-taken by a later openNext() call: while curId
+// is live and its bytes are not exhausted, openNext() is a no-op return
+// true (the engine polls it in its loop condition; mid-page switching
+// was the 2.6.18 structural bug).
+bool PrintQueue::openNext() {
+  // a current job with unread bytes: keep it (idempotent contract)
+  if (curId) {
+    if (resident_) {
+      if (resOff_ < stageLen_[curSlot_] + tailLen_[curSlot_]) return true;
+    } else if (reader && reader.available() > 0) {
+      return true;
     }
-    dir.close();
+    // exhausted: finish it right here (the engine may also call
+    // finishCurrent() itself; both are safe)
+    finishCurrent();
   }
-  if (!best) return false;
-  curId = best;
-  curIsPwg = bestIsPwg;
-  String p = jobPath(best, true) + (curIsPwg ? "w" : "");
-  reader = LittleFS.open(p, "r");
-  if (!reader) {
-    // Listed but unopenable (littlefs corruption): remove it instead of
-    // picking the same lowest id on every hasData() call forever - a hot
-    // failed-open loop that starves loop().
-    LittleFS.remove(p);
-    if (pending > 0) pending--;
-    return false;
+  // find the oldest waiting job - the GLOBAL minimum spool id across BOTH
+  // homes (a resident job and a flash job compete by arrival order; taking
+  // residents first would print job 3 before jobs 1/2 that were evicted
+  // to flash while waiting - the host ram-multi group pins the order).
+  // Walk the directory for the lowest flash id, then pick whichever of
+  // [lowest resident, lowest flash] is smaller.
+  int bestSlot = -1;
+  uint32_t bestResident = 0;
+  uint32_t bestId = 0;              // lowest flash-home id (directory walk)
+  for (int i = 0; i < MAX_CONCURRENT_JOBS; i++) {
+    if (stageBuf_[i] && finalized_[i] && writerIds[i] &&
+        (bestResident == 0 || writerIds[i] < bestResident)) {
+      bestSlot = i; bestResident = writerIds[i];
+    }
   }
-  return reader && reader.available() > 0;
+  {
+    File dir = LittleFS.open(QUEUE_FILES_PREFIX);
+    if (dir && dir.isDirectory()) {
+      File f;
+      while ((f = dir.openNextFile())) {
+        String n = f.name();
+        f.close();
+        if (!n.startsWith("/")) n = String(QUEUE_FILES_PREFIX) + n;
+        bool pwg = n.endsWith(".okw");
+        if (!pwg && !n.endsWith(".ok")) continue;
+        uint32_t id = (uint32_t) n.substring(n.lastIndexOf('/') + 1, n.length() - (pwg ? 4 : 3)).toInt();
+        if (id && (bestId == 0 || id < bestId)) { bestId = id; bestIsPwg = pwg; }
+      }
+      dir.close();
+    }
+  }
+  if (bestSlot >= 0 && (bestId == 0 || bestResident < bestId)) {
+    // resident home: the slot's stage+tail are the job bytes
+    curId = bestResident;
+    curIsPwg = writerIsPwg[bestSlot];
+    resident_ = true;
+    curSlot_ = bestSlot;
+    resOff_ = 0;
+    winLen_ = 0;
+    reader = File();
+    return true;
+  }
+  if (!bestId) return false;
+  // flash home
+  {
+    String p = jobPath(bestId, true) + (bestIsPwg ? "w" : "");
+    reader = LittleFS.open(p, "r");
+    if (!reader) {
+      // Listed but unopenable (littlefs corruption): remove it instead of
+      // picking the same lowest id on every openNext() call forever - a
+      // hot failed-open loop that starves loop().
+      LittleFS.remove(p);
+      if (pending > 0) pending--;
+      return openNext();           // try the next candidate (bounded: ids are finite)
+    }
+    curId = bestId;
+    curIsPwg = bestIsPwg;
+    resident_ = false;
+    curSlot_ = -1;
+    resOff_ = 0;
+    winLen_ = 0;
+    return reader && reader.available() > 0;
+  }
 }
 
+// readSpan(): a contiguous run of the current job's bytes. Resident:
+// a pointer straight into PSRAM (the stage holds the head; a PSRAM tail
+// holds the rest - the span ends at the stage boundary, the next span
+// serves the tail). Flash: a slice of the read-ahead window (one
+// File::read per fill). Returns 0 when the current job is exhausted
+// (or no job is current - the engine treats that as "finish it").
+size_t PrintQueue::readSpan(uint8_t*& p, size_t want) {
+  p = nullptr;
+  if (want == 0) return 0;
+  if (!curId) return 0;
+  if (resident_) {
+    const size_t jobLen = stageLen_[curSlot_] + tailLen_[curSlot_];
+    if (resOff_ >= jobLen) return 0;
+    if (resOff_ < stageLen_[curSlot_]) {
+      // head lives in the stage: hand out the rest of the stage, capped
+      // by want (the engine's want is its feed budget - the PWG decoder
+      // gets fed byte-by-byte from the span, the RAW path block-writes
+      // the span)
+      size_t n = stageLen_[curSlot_] - resOff_;
+      if (n > want) n = want;
+      p = stageBuf_[curSlot_] + resOff_;
+      span_ = p; spanLen_ = n;
+      return n;
+    }
+    // tail part: the PSRAM tail, offset into it
+    size_t toff = resOff_ - stageLen_[curSlot_];
+    if (toff >= tailLen_[curSlot_]) return 0;   // defensive: job ended
+    size_t n = tailLen_[curSlot_] - toff;
+    if (n > want) n = want;
+    p = tailBuf_[curSlot_] + toff;
+    span_ = p; spanLen_ = n;
+    return n;
+  }
+  // flash home: read-ahead window. One VFS read per window-ful, not one
+  // per byte - the 2.6.18 engine paid available()+read()+hasData() per
+  // INPUT byte (~28 us each on the host bench; a 3 MB PWG job spent
+  // ~84 s in read ceremony alone before the port did any printing).
+  if (resOff_ >= winBase_ + winLen_ || resOff_ < winBase_) {
+    // (re)fill the window at the current offset
+    winBase_ = resOff_;
+    winLen_ = reader.read(win_, sizeof(win_));
+  }
+  if (resOff_ >= winBase_ + winLen_) return 0;   // EOF
+  {
+    size_t off = resOff_ - winBase_;
+    size_t n = winLen_ - off;
+    if (n > want) n = want;
+    p = win_ + off;
+    span_ = p; spanLen_ = n;
+    return n;
+  }
+}
+
+// consume(n): the first n bytes of the last span are spent. Partial
+// consumption is the port-backpressure case (the printer took a prefix;
+// the engine resumes the remainder on the next step).
+void PrintQueue::consume(size_t n) {
+  if (n == 0) return;
+  if (n > spanLen_) n = spanLen_;
+  resOff_ += n;
+  spanLen_ -= n;
+  span_ = span_ ? span_ + n : nullptr;
+}
+
+// pushback() semantics on the span reader: the engine's deferred byte is
+// re-armed (pbValid) exactly like 2.4.2 - one byte, the last one READ
+// by readByte(). The span API does not need pushback (the engine does
+// not consume what the port did not take), but the legacy per-byte
+// surface keeps the 2.4.2 contract for the raw path.
 int PrintQueue::readByte() {
   if (pbValid) {
     pbValid = false;                    // consuming the pushback slot: the
-    pbFresh = true;                      // replayed byte can itself be parked
-    return pbByte;                       // again (a busy printer retries the
-  }                                      // SAME byte indefinitely)
-  if (!reader || !reader.available()) { pbValid = false; pbFresh = false; return -1; }
-  int b = reader.read();
-  if (b >= 0) { pbByte = (uint8_t)b; pbFresh = true; }   // armable
-  return b;
+    pbFresh = true;                     // replayed byte can itself be parked
+    return pbByte;                      // again (a busy printer retries the
+  }                                     // SAME byte indefinitely)
+  uint8_t* p = nullptr;
+  size_t n = readSpan(p, 1);
+  if (!n) { pbValid = false; pbFresh = false; return -1; }
+  pbByte = *p;
+  pbFresh = true;
+  consume(1);
+  return pbByte;
 }
 
 void PrintQueue::pushback() {
@@ -810,13 +1102,41 @@ void PrintQueue::pushback() {
   if (pbFresh) pbValid = true;
 }
 
-void PrintQueue::dropCurrent() {
-  if (reader) {
+// finishCurrent(): the engine completed the job - release everything the
+// job held (a resident slot back to the pool / a flash file removed),
+// leave the reader closed. Idempotent.
+void PrintQueue::finishCurrent() {
+  if (!curId) return;
+  uint32_t id = curId;
+  bool wasResident = resident_;
+  int slot = curSlot_;
+  if (!wasResident && reader) {
+    String p = jobPath(id, true) + (curIsPwg ? "w" : "");
     reader.close();
-    LittleFS.remove(jobPath(curId, true) + (curIsPwg ? "w" : ""));
-    if (pending > 0) pending--;
-    canStoreAt_ = 0;   // 2.6.1: FS changed - canStore() re-walks
+    LittleFS.remove(p);
   }
+  closeReader_();
+  curId = 0;
+  if (pending > 0) pending--;
+  // the slot's bookkeeping for a resident job dies with it
+  if (wasResident && slot >= 0) {
+    // releaseStage() already ran inside closeReader_(); clear the rest
+    finalized_[slot] = false;
+    writerIds[slot] = 0;
+    stageLen_[slot] = 0;
+    if (tailBuf_[slot]) { free(tailBuf_[slot]); tailBuf_[slot] = nullptr; }
+    tailLen_[slot] = 0;
+    tailCap_[slot] = 0;
+  }
+  canStoreAt_ = 0;   // FS changed (file removed) - canStore() re-walks
+  (void)id;
+}
+
+void PrintQueue::dropCurrent() {
+  // the error-path twin of finishCurrent(): same teardown (the job is
+  // GONE either way - printed fully or died), the caller names the reason
+  // in its own log line.
+  finishCurrent();
 }
 
 // Cancel-Job target: remove a WAITING job by its spool id. The job the
@@ -825,7 +1145,23 @@ void PrintQueue::dropCurrent() {
 // -found so the UI does not believe a running print was cancelled.
 bool PrintQueue::removeJobById(uint32_t id) {
   if (!id) return false;
-  if (reader && curId == id && reader.available() > 0) return false;  // mid-print
+  if (curId == id && (resident_ ? resOff_ < stageLen_[curSlot_] + tailLen_[curSlot_]
+                                : (reader && reader.available() > 0))) {
+    return false;  // mid-print
+  }
+  // a resident waiting job with this id?
+  for (int i = 0; i < MAX_CONCURRENT_JOBS; i++) {
+    if (stageBuf_[i] && finalized_[i] && writerIds[i] == id) {
+      if (resident_ && curSlot_ == i) return false;   // (guarded above)
+      releaseStage(i);
+      finalized_[i] = false;
+      writerIds[i] = 0;
+      if (tailBuf_[i]) { free(tailBuf_[i]); tailBuf_[i] = nullptr; }
+      tailLen_[i] = 0; tailCap_[i] = 0;
+      if (pending > 0) pending--;
+      return true;
+    }
+  }
   File dir = LittleFS.open(QUEUE_FILES_PREFIX);
   if (!dir || !dir.isDirectory()) return false;
   File f;
@@ -839,9 +1175,9 @@ bool PrintQueue::removeJobById(uint32_t id) {
                                            n.length() - (pwg ? 4 : 3)).toInt();
     if (fid == id) {
       // the reader may sit on this very file with available()==0 (exhausted
-      // but not yet advanced): hasData() would next close+remove it anyway;
+      // but not yet finished): finishCurrent() would release it anyway;
       // removing here while the reader is still open is fine (close first)
-      if (reader && curId == id) reader.close();
+      if (reader && curId == id) closeReader_();
       LittleFS.remove(n);
       if (pending > 0) pending--;
       return true;
@@ -856,11 +1192,13 @@ size_t PrintQueue::usedBytes() const {
 }
 
 size_t PrintQueue::payloadBytes() const {
-  // Spool PAYLOAD: the bytes of job files waiting on flash. Two sources:
+  // Spool PAYLOAD: the bytes of queued jobs, wherever they live.
   //  1. OPEN .tmp writers - bytes that arrived but are still in the FS
   //     write buffer / not flushed to a readable file yet. Summing
   //     writerBytes[] for every open writer is walk-free and immediate.
-  //  2. finalized .ok/.okw files - read by a directory walk (a handful of
+  //  2. RESIDENT finalized jobs - their stage+tail bytes, straight from
+  //     the bookkeeping (the flash walk cannot see them).
+  //  3. finalized .ok/.okw files - read by a directory walk (a handful of
   //     files, at most one walk per panel render).
   // The 2.4.7 version only did the walk: a Windows socket job mid-receive
   // showed payload 0 while its bytes sat in the write buffer (2.4.8 field
@@ -870,39 +1208,75 @@ size_t PrintQueue::payloadBytes() const {
   // reports the FILE length - the payload actually queued, which is the
   // honest thing to show. Open writers are counted from writerBytes, NOT
   // from a walk of a file that is still growing.
-  // 2.5.0: RAM-staged bytes count too (a staged job is payload the flash
-  // walk cannot see) - mid-receive the badge number keeps moving in RAM
-  // exactly as it did on the flash-direct path. 2.6.13: a job with a
-  // stage AND a PSRAM tail sums both (writerBytes[] already counts the
-  // whole job on the flash-direct path, but this branch is the staged
-  // one, so the tail term is added explicitly).
+  // 2.6.17: the FLASH tail is spooled payload too. Report 24's log froze
+  // "спул=6029290 Б" for six seconds while 2.1 MB kept pouring into the
+  // flash tail - the counter lied by exactly tailFileBytes_. Badge and
+  // [dbg] now track the whole job wherever its bytes live.
+  // 2.6.19: the walk runs ONLY when no RAM bookkeeping exists (idle box)
+  // - with any writer/resident job the RAM sums are complete and exact.
   size_t sum = 0;
+  bool anyRam = false;
   for (int i = 0; i < MAX_CONCURRENT_JOBS; i++) {
-    if (writers[i]) sum += writerBytes[i];        // in-flight .tmp writer
-    else if (stageBuf_[i]) sum += stageLen_[i] + tailLen_[i];   // RAM stage + PSRAM tail
-    // 2.6.17: the FLASH tail is spooled payload too. Report 24's log froze
-    // "спул=6029290 Б" for six seconds while 2.1 MB kept pouring into the
-    // flash tail - the counter lied by exactly tailFileBytes_. Badge and
-    // [dbg] now track the whole job wherever its bytes live.
-    if (tailFileBytes_[i]) sum += tailFileBytes_[i];
-  }
-  if (sum == 0) {
-    // fast path: no open writers - only finalized jobs can add payload
-    File dir = LittleFS.open(QUEUE_FILES_PREFIX);
-    if (!dir || !dir.isDirectory()) return 0;
-    File f;
-    while ((f = dir.openNextFile())) {
-      bool isJob = !f.isDirectory();
-      if (isJob) sum += (size_t)f.size();
-      f.close();
+    if (writers[i]) { sum += writerBytes[i]; anyRam = true; }        // in-flight .tmp writer
+    else if (stageBuf_[i]) {
+      sum += stageLen_[i] + tailLen_[i];                            // stage + PSRAM tail (receiving OR resident)
+      anyRam = true;
     }
-    dir.close();
+    if (tailFileBytes_[i]) { sum += tailFileBytes_[i]; anyRam = true; }
   }
+  if (anyRam) return sum;
+  // fast path: no open writers and no residents - only finalized flash
+  // jobs can add payload
+  File dir = LittleFS.open(QUEUE_FILES_PREFIX);
+  if (!dir || !dir.isDirectory()) return 0;
+  File f;
+  while ((f = dir.openNextFile())) {
+    bool isJob = !f.isDirectory();
+    if (isJob) sum += (size_t)f.size();
+    f.close();
+  }
+  dir.close();
   return sum;
 }
 
 size_t PrintQueue::currentJobSize() const {
-  // 2.5.0: unchanged semantics (the reader is always a flash file now -
-  // staged jobs are flushed at endJob before the engine can see them).
+  // 2.6.19: resident jobs have no file - the size is the bookkeeping sum.
+  if (curId && resident_ && curSlot_ >= 0)
+    return stageLen_[curSlot_] + tailLen_[curSlot_];
   return reader ? (size_t)reader.size() : 0;
+}
+
+int PrintQueue::residentCount() const {
+  return countResident_();
+}
+
+// 2.6.18 hasData() - now a pure REPORT (the 2.6.18 version ALSO advanced
+// the reader to the next job when the current one ran out of bytes: the
+// while-loop condition of the old engine moved jobs mid-page and the
+// previous job's epilogue died undrained; openNext() is the explicit
+// switch now).
+bool PrintQueue::hasData() {
+  if (curId) {
+    if (resident_) {
+      const size_t jobLen = stageLen_[curSlot_] + tailLen_[curSlot_];
+      return resOff_ < jobLen;
+    }
+    if (reader && reader.available() > 0) return true;
+    // current flash job exhausted: it is finished, not switched
+    return false;
+  }
+  // no current job: something waiting?
+  if (countResident_() > 0) return true;
+  File dir = LittleFS.open(QUEUE_FILES_PREFIX);
+  if (!dir || !dir.isDirectory()) return false;
+  bool any = false;
+  File f;
+  while ((f = dir.openNextFile()) && !any) {
+    String n = f.name();
+    f.close();
+    if (!n.startsWith("/")) n = String(QUEUE_FILES_PREFIX) + n;
+    if (n.endsWith(".ok") || n.endsWith(".okw")) any = true;
+  }
+  dir.close();
+  return any;
 }

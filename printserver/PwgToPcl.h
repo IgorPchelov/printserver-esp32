@@ -90,7 +90,13 @@ public:
 
   void begin(OutFn out, void* ctx) {
     this->out = out; this->ctx = ctx;
-    batchOut = nullptr;      // fresh decoder state: legacy sink only (2.6.1)
+    // 2.6.19: begin() no longer clears batchOut - PrintEngine arms the
+    // decoder once (begin + setBatchOut) and REUSES the sink across jobs
+    // (the .ino installs its LPT batch sink once at boot; per-job begin
+    // used to wipe it, and the re-arm dance after every job was a defect
+    // magnet: a path that forgot setBatchOut silently paid the 2.6.1
+    // per-byte ceremony). A caller that WANTS the legacy per-byte sink
+    // passes it here explicitly or calls setBatchOut(nullptr).
     phase = Phase::SYNC;
     fill = 0; syncVal = 0;
     pages = rowsOut = inRow = outRow = 0;

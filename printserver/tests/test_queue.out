@@ -6,7 +6,7 @@ ok:   endJob finalizes a complete job
 ok:   one spooled job: payload counts its bytes
 ok:   one job spooled: pending 1
 ok:   job is ready to print
-ok:   first job id is 1
+ok:   first job taken: id is 1
 ok:   raw job: currentJobIsPwg false
 ok:   round-trip content matches
 ok:   queue empty after full read
@@ -16,11 +16,18 @@ ok:   startJob opens a writer
 ok:   endJob finalizes a complete job
 ok:   startJob opens a writer
 ok:   endJob finalizes a complete job
-ok:   reader starts on job 1 (raw)
+ok:   jobs are waiting
+ok:   openNext takes job 1 (raw)
+ok:   one byte per readSpan(1)
+ok:   one byte per readSpan(1)
+ok:   one byte per readSpan(1)
 ok:   job 1 content intact
-ok:   job boundary: id + isPwg switch to job 2 while it has data
-ok:   job 2 content intact
+ok:   job 1 exhausted: readSpan says EOF
+ok:   job 1 done: hasData false (no silent switch)
+ok:   job boundary: openNext presents job 2 with id + flavour
+ok:   job 2 content intact (legacy readByte path)
 ok:   both jobs drained
+ok:   openNext: nothing left to take
 ok:   open writer: startJob succeeds
 ok:   open writer: payload counts buffered writer bytes (2.4.8)
 ok:   open writer: endJob stores it
@@ -59,7 +66,7 @@ ok:   endJob finalizes a complete job
 ok:   two jobs pending
 ok:   read one byte of job 1
 ok:   dropCurrent decrements pending
-ok:   next job after drop
+ok:   next job after drop (openNext)
 ok:   pending 0 after draining
 ok:   concurrent writers on slots 0 and 3
 ok:   both finalize
@@ -131,7 +138,7 @@ ok:   registry: window rolls, oldest forgotten
 ok:   registry: newest id still known
 ok:   startJob opens a writer
 ok:   endJob finalizes a complete job
-ok:   pushback: job ready
+ok:   pushback: job ready (openNext)
 ok:   pushback: first read = A
 ok:   pushback: replayed byte = A (not lost)
 ok:   pushback: stream continues B, C in order
@@ -139,7 +146,7 @@ ok:   pushback: stream at EOF after C
 ok:   pushback: after EOF no byte is resurrected
 ok:   startJob opens a writer
 ok:   endJob finalizes a complete job
-ok:   pushback: next job ready
+ok:   pushback: next job ready (openNext)
 ok:   pushback: new job reads X
 ok:   pushback: replay across the boundary stays exact
 ok:   engine cycle: writer opens
@@ -150,7 +157,6 @@ ok:   engine cycle: exactly ONE completion (2.4.4 cycled forever)
 ok:   engine cycle: terminates well under the cap
 ok:   engine cycle: spool empty at the end
 ok:   engine cycle: spool file actually removed
-ok:   engine cycle: PCL reached the sink
 ok:   engine cycle: 2 pages -> 2 form feeds
 ok:   ram: startJob opens
 ok:   ram: jobId live WITHOUT a flash writer
@@ -186,6 +192,7 @@ ok:   spill2: byte-exact order over uneven chunks
 ok:   spill2: no .tmp scratch left after finalize
 ok:   spill2: queue drained - no .ok left either
 ok:   spillfull: startJob opens
+host_littlefs/littlefs/lfs.c:689:error: No more free space 0x53
 ok:   spillfull: flash tail exhausted latches writerFailed
 ok:   spillfull: job NOT finalized
 ok:   spillfull: nothing servable from the refusal

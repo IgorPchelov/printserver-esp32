@@ -45,6 +45,7 @@
 #include "PrintQueue.h"
 #include "NetService.h"
 #include "PwgToPcl.h"
+#include "PrintEngine.h"   // 2.6.19: the engine loop as a host-tested module
 #include "WebPages.h"
 #include "IppBody.h"
 #include "LogRing.h"
@@ -493,360 +494,200 @@ void panelPump() {
   delay(1);
 }
 
-// ---- PWG->PCL conversion state (active when queue.currentJobIsPwg()) ----
-PwgToPcl pwg;
-bool pwgActive = false;
-// 2.4.11: the ONE numerator for every "напечатано A из Б" display site.
-// While a PWG job prints: the INPUT position (pwg.inputFed()). After it
-// completes (pwgActive dropped): the LATCHED value - NOT printBytes, which
-// counts the ~6x-inflated PCL output and reads as "356%" against the
-// input-size denominator. Raw pass-through jobs have no decoder: LPT bytes
-// are the input bytes, printBytes stays the numerator.
-static unsigned long engineDoneBytes() {
-  if (pwgActive) { lastPwgFed = pwg.inputFed(); return lastPwgFed; }
-  if (lastPwgFed) return lastPwgFed;         // latched at completion
-  return printBytes;                          // raw job (or idle): LPT bytes
-}
-bool pwgFailed = false;
-// Panel service bookkeeping for the non-blocking print engine (2.4.2):
-// while the engine waits out a busy printer, the OLED/LED/LPT poll and the
-// web/mDNS stack still get their slice between single-byte retries.
-uint32_t lastPanelService = 0;
-// Job id the print engine currently works on. hasData() advances the reader
-// to the NEXT queued job (silently - it closes/removes the old file and
-// opens the new one inside the while-condition), so this id is compared on
-// every byte to detect job boundaries inside one 512-byte chunk.
-uint32_t engineJobId = 0;
 
-// callback: PCL output byte -> LPT, non-blocking flavour (2.4.3). The sink
-// contract mirrors the engine's write results: OK = byte sent; HOLD = the
-// port was busy for the whole write budget - byte NOT sent, pump() will
-// retry it; FAIL = port hard-dead (deselected with nothing ever wired).
-// The old sink blocked 120 s per byte, and returning false aborted the
-// whole job on a merely-busy printer.
-PwgToPcl::Sink pwgOut(void*, uint8_t b) {
+// ---- print engine (2.6.19) ----
+// The engine LOOP itself is PrintEngine.h - a host-tested module (see
+// tests/test_engine.cpp). Everything device-specific lives HERE and only
+// here: the LPT Port adapter, the state machine the web panel and the
+// OLED read, the numerator bookkeeping, the honest verdict lines. The old
+// in-.ino loop (2.4.2-2.6.18) is retired: its per-byte VFS reads (three
+// queue calls per input byte, ~28 us each - a 3 MB PWG job paid ~84 s of
+// pure read ceremony) and its while-hasData() structure (which moved the
+// reader to the NEXT job the moment this one ran out of bytes, discarding
+// the running job's epilogue - the last page of the previous job never
+// ejected) both live only in the history notes now.
+PwgToPcl pwg;                       // the decoder the engine feeds
+// 2.6.19: the decoder's sinks (set up ONCE in setup(); begin() no longer
+// wipes them - see PwgToPcl.h). The batch sink is the only one the engine
+// uses; the per-byte sink below exists as the safe fallback the decoder
+// itself would use if a code path ever dropped batchOut.
+static PwgToPcl::Sink engineOutBatch_(void*, const uint8_t* buf, size_t len,
+                                       size_t& done) {
+  size_t d = 0;
+  ParallelPort::WriteResult r =
+      lpt.writeBlockBudget(buf, len, PWG_PUMP_BUDGET_MS, &d);
+  done = d;
+  printBytes += d;                   // LPT bytes out (the raw numerator)
+  switch (r) {
+    case ParallelPort::WriteResult::OK:
+      return PwgToPcl::Sink::OK;
+    case ParallelPort::WriteResult::DESELECTED:
+      return PwgToPcl::Sink::FAIL;      // engine drops by port status
+    default:
+      return PwgToPcl::Sink::HOLD;       // budget out mid-run: retry the rest
+  }
+}
+static PwgToPcl::Sink engineOut_(void*, uint8_t b) {
   ParallelPort::WriteResult r = lpt.writeByteBudget(b, LPT_BYTE_BUDGET_MS);
   switch (r) {
     case ParallelPort::WriteResult::OK:
       printBytes++;
       return PwgToPcl::Sink::OK;
     case ParallelPort::WriteResult::DESELECTED:
-      return PwgToPcl::Sink::FAIL;      // engine holds/drops by port status
+      return PwgToPcl::Sink::FAIL;
     default:
-      return PwgToPcl::Sink::HOLD;      // busy: retry after panel service
+      return PwgToPcl::Sink::HOLD;
   }
 }
 
-// 2.6.1 (field report 10): BATCH sink - the converter's whole contiguous
-// ring run in ONE call, via ParallelPort::writeBlockBudget(). The per-byte
-// pwgOut above re-ran the full Centronics acceptance ceremony for EVERY
-// PCL byte: a 518 KB Android page is ~259 000 output bytes, and at
-// ~80-120 us of pure per-byte overhead (acceptance wait + strobe +
-// confirm) that is ~25 s of ceremony ON TOP of the printer's own pace.
-// Field evidence: the same page printed faster from the raw 9100 path,
-// which has far less per-byte overhead - "эти же данные socket печатает
-// моментально, Android долго". The batch run shares one budget; a
-// mid-run busy stops it with the prefix counted, pump() retries from the
-// remainder - the engine stays non-blocking exactly as before.
-PwgToPcl::Sink pwgOutBatch(void*, const uint8_t* buf, size_t len, size_t& done) {
-  // 2.6.18: `done` is filled by writeBlockBudget() - the prefix the port
-  // strobed before the budget expired. The decoder advances its ring by
-  // exactly that prefix, so a mid-run stop costs nothing: the remainder
-  // retries after the panel slice and NO byte is sent twice (see PwgToPcl.h
-  // for the 2.6.18 field defect this closes).
-  ParallelPort::WriteResult r =
-      lpt.writeBlockBudget(buf, len, PWG_PUMP_BUDGET_MS, &done);
-  printBytes += done;
-  switch (r) {
-    case ParallelPort::WriteResult::OK:
-      return PwgToPcl::Sink::OK;
-    case ParallelPort::WriteResult::DESELECTED:
-      return PwgToPcl::Sink::FAIL;      // engine holds/drops by port status
-    default:
-      return PwgToPcl::Sink::HOLD;      // budget out mid-run: retry the rest
+// LPT as the engine's Port: one writeBlockBudget() per span, `done`
+// counted (the 2.6.18 byte-exact contract - see PwgToPcl.h).
+struct LptPort : PrintEngine::Port {
+  PrintEngine::PortResult writeBlock(const uint8_t* buf, size_t len,
+                                     uint32_t budgetMs, size_t& done) override {
+    ParallelPort::WriteResult r = lpt.writeBlockBudget(buf, len, budgetMs, &done);
+    return r == ParallelPort::WriteResult::OK
+               ? PrintEngine::PortResult::OK
+               : r == ParallelPort::WriteResult::DESELECTED
+                     ? PrintEngine::PortResult::DESELECTED
+                     : PrintEngine::PortResult::TIMEOUT;
   }
-}
+} lptPort;
+PrintEngine engine(queue, pwg, lptPort);
 
-// Set up (or tear down) the converters for the queue's CURRENT job. Called at
-// the IDLE->PRINTING start AND at every job boundary inside the byte loop:
-// the engine must never stream a new job through the previous job's setup -
-// a .okw arriving after a .ok used to go to the port raw (garbage pages),
-// and anything after a .okw hit the live decoder ("bad sync"/"bad header")
-// and was dropped. Only a single-job queue ever printed correctly.
-// 2.6.8: EMERGENCY STOP for the /queue-clear button (field report 17:
-// the web reboot was refused with a queue behind a paper-out printer and
-// the user had to press the devboard's EN button). Tears the CURRENT job
-// down: the PWG converter state, the queue's reader/current file, the
-// engine state - mirrors the pwgFailed drop path minus the error texts.
-// The LPT port may finish the byte it already latched (no pause exists
-// on a parallel port); the engine stops FEEDING after it. Callers run in
-// loop() context only (the web handler is serviced from panelPump).
+// 2.4.11: the ONE numerator for every "напечатано A из Б" display site.
+// While a PWG job prints: the INPUT position (the decoder's inputFed()).
+// After it completes: the LATCHED value - NOT printBytes, which counts the
+// ~6x-inflated PCL output and reads as "356%" against the input-size
+// denominator. Raw pass-through jobs have no decoder: LPT bytes are the
+// input bytes, printBytes stays the numerator.
+static unsigned long engineDoneBytes() {
+  if (engine.active() && engine.isPwg()) { lastPwgFed = engine.inputFed(); return lastPwgFed; }
+  if (engine.active() && !engine.isPwg()) return engine.inputFed();   // raw: LPT bytes
+  if (lastPwgFed) return lastPwgFed;         // latched at completion (PWG)
+  return printBytes;                          // idle / raw-session total
+}
+bool pwgFailed = false;
+// Job id the engine currently works on (verdict lines + registry upkeep).
+uint32_t engineJobId = 0;            // (engineJobBytes stays the 2.4.9
+                                     // global above - the panel reads it)
+
+// 2.6.8: EMERGENCY STOP for the /queue-clear button (field report 17: the
+// web reboot was refused with a queue behind a paper-out printer and the
+// user had to press the devboard's EN button). Tears the CURRENT job
+// down: the decoder state, the queue's reader/job and the engine state go
+// together. The LPT port may finish the block it already latched (no
+// pause exists on a parallel port); the engine stops FEEDING after it.
+// Callers run in loop() context only (the web handler is serviced from
+// panelPump).
 void engineAbortCurrentJob(const char* why) {
-  if (engState != EngineState::PRINTING) return;   // nothing to stop
+  if (!engine.active()) return;              // nothing to stop
   logf("%s\n", why);
-  if (pwgActive) { pwg.end(); pwgActive = false; }  // flush converter state
+  engine.abort();                             // queue release + engine idle
   pwgFailed = false;
   lastPwgFed = 0;
-  queue.dropCurrent();                 // close reader + remove the file
   engineJobId = 0;
   engState = EngineState::IDLE;
   display.setState(uiFor(engState));
 }
 
-void engineSwitchJob() {
-  if (pwgActive) {                 // finish the converted job: raster end +
-    pwg.end();                     // form feed flush the last partial page.
-                                   // end() only QUEUES the epilogue; the
-                                   // drain stage after the byte loop pumps
-                                   // it out before the job completes.
-    pwgActive = false;
-  }
-  engineJobId = queue.currentJobId();
-  // "Печатано байт" counts the CURRENT job's bytes out to LPT (web badge
-  // + status row + [dbg] line all quote it). It was never reset between
-  // jobs, so after a day of printing the row showed a lifetime total
-  // (36641 in the field log after ONE 39 KB job - the counter carried the
-  // session's earlier jobs). Reset at the job boundary: the number the
-  // panel shows always describes the print in progress / just finished.
-  printBytes = 0;
-  // 2.4.11: clear the latched PWG numerator too (engineDoneBytes): a new
-  // job must not inherit the finished job's 100% while its own counter
-  // is still at zero.
-  lastPwgFed = 0;
-  // 2.4.9 "A из Б (N%)": the job's file size, captured once at the
-  // boundary. PrintQueue owns the reader; expose the size through a new
-  // currentJobSize() so the panel can compute the percentage without
-  // walking the directory behind the queue's back.
-  engineJobBytes = (uint32_t)queue.currentJobSize();
-  queue.markJobState(engineJobId, 5);   // processing: engine feeds this job now
-  if (queue.currentJobIsPwg()) {
-    pwg.begin(pwgOut, nullptr);    // fresh decoder state for the new job
-    pwg.setBatchOut(pwgOutBatch);  // 2.6.1: whole-run LPT writes (see above)
-    pwgActive = true;
-    pwgFailed = false;
-    logln("[pwg] job is image/pwg-raster -> converting to PCL");
-  }
-}
-
+// The thin loop wrapper: state machine + honest verdict lines around the
+// engine module's step(). One step per loop() pass keeps the panel alive;
+// the busy-port waits inside step() are budget-bounded as always.
 void processQueue() {
   net.setBusy(engState != EngineState::IDLE);   // defer AP->STA switchover while a
                                                 // job is in flight (it would die)
   if (engState == EngineState::RECEIVING) return;    // spool first
-  if (engState == EngineState::IDLE && queue.hasData()) {
+  LptStatus st = lpt.status();
+  // 2.6.7 (field report 16): the paper-out WAIT is honest, but the operator
+  // who walked away comes back to "Заданий в очереди: 4" with no hint WHY
+  // the queue is not moving. One reminder line per minute into the log
+  // names the stall and the exit: add paper, or clear the queue from the
+  // web panel (/queue-clear, new button).
+  static uint32_t paperWaitLastMs = 0;
+  static uint32_t paperWaitSinceMs = 0;
+  if (engState == EngineState::PRINTING &&
+      (st == LptStatus::PAPER_OUT || st == LptStatus::ERROR_STATE)) {
+    display.setPrinterStatus(st);      // keep job, wait for operator
+    uint32_t now = millis();
+    if (paperWaitSinceMs == 0) paperWaitSinceMs = now;
+    if (now - paperWaitLastMs >= 60000UL) {
+      paperWaitLastMs = now;
+      logf("[q] печать стоит: %s, заданий в очереди %d (%lu c) - "
+           "вставьте бумагу или очистите очередь на веб-панели\n",
+           st == LptStatus::PAPER_OUT ? "нет бумаги" : "ошибка принтера",
+           queue.pendingCount(),
+           (unsigned long)((now - paperWaitSinceMs) / 1000UL));
+    }
+    return;
+  }
+  if ((st == LptStatus::ONLINE || st == LptStatus::BUSY) && paperWaitSinceMs) {
+    // printing resumed after the wait: reset the reminder timers so a
+    // NEW paper-out starts a fresh 60 s cadence
+    paperWaitLastMs = 0;
+    paperWaitSinceMs = 0;
+  }
+  // Printer KNOWN to be connected (SELECT driven high at least once) but
+  // deselected right now (powered off / offline button): hold the job and
+  // wait - the moment poll() sees SELECT high again, printing resumes from
+  // exactly this span. A port where SELECT never asserted (nothing wired)
+  // does NOT pause here: writeBlock fails fast and the job drops with
+  // "нет ответа LPT" instead of silently piling up forever.
+  if (engState == EngineState::PRINTING && st == LptStatus::OFFLINE &&
+      lpt.selectEverWired()) {
+    display.setPrinterStatus(LptStatus::OFFLINE);
+    return;
+  }
+  // ---- one engine step ----
+  PrintEngine::Step s = engine.step();
+  if (s == PrintEngine::Step::IDLE) return;   // nothing to do
+  if (engine.active() && engineJobId != queue.currentJobId()) {
+    // a job OPENED this step (or the id changed - it never changes mid-job
+    // now: openNext() is idempotent while bytes remain): arm the
+    // per-job bookkeeping and log the flavour line.
+    engineJobId = queue.currentJobId();
+    engineJobBytes = (uint32_t)queue.currentJobSize();
+    printBytes = 0;
+    lastPwgFed = 0;
+    queue.markJobState(engineJobId, 5);   // processing: engine feeds it now
+    if (engine.isPwg()) {
+      logln("[pwg] job is image/pwg-raster -> converting to PCL");
+    } else {
+      logln("[q] raw job (passthrough: данные как есть) -> LPT");
+    }
     engState = EngineState::PRINTING;
     display.setState(UiState::PRINTING);
-    engineSwitchJob();                            // converters for job #1
   }
-  if (engState == EngineState::PRINTING) {
-    LptStatus st = lpt.status();
-    // 2.6.7 (field report 16): the paper-out WAIT is honest, but the
-    // operator who walked away comes back to "Заданий в очереди: 4"
-    // with no hint WHY the queue is not moving. One reminder line per
-    // minute into the log names the stall and the exit: add paper, or
-    // clear the queue from the web panel (/queue-clear, new button).
-    static uint32_t paperWaitLastMs = 0;
-    static uint32_t paperWaitSinceMs = 0;
-    if (st == LptStatus::PAPER_OUT || st == LptStatus::ERROR_STATE) {
-      display.setPrinterStatus(st);      // keep job, wait for operator
-      uint32_t now = millis();
-      if (paperWaitSinceMs == 0) paperWaitSinceMs = now;
-      if (now - paperWaitLastMs >= 60000UL) {
-        paperWaitLastMs = now;
-        logf("[q] печать стоит: %s, заданий в очереди %d (%lu c) - "
-             "вставьте бумагу или очистите очередь на веб-панели\n",
-             st == LptStatus::PAPER_OUT ? "нет бумаги" : "ошибка принтера",
-             queue.pendingCount(),
-             (unsigned long)((now - paperWaitSinceMs) / 1000UL));
-      }
-      return;
+  switch (s) {
+    case PrintEngine::Step::BUSY:
+      break;                     // work done or busy port; next pass continues
+    case PrintEngine::Step::DONE: {
+      // the job finished fully - epilogue drained (PWG) / last span out (RAW)
+      logln(engine.isPwg() ? "[pwg] job complete (epilogue drained)"
+                          : "[q] raw job complete");
+      queue.markJobState(engineJobId, 9);      // completed
+      engineJobId = 0;
+      engState = EngineState::IDLE;
+      display.setState(uiFor(engState));
+      break;
     }
-    if ((st == LptStatus::ONLINE || st == LptStatus::BUSY) && paperWaitSinceMs) {
-      // printing resumed after the wait: reset the reminder timers so a
-      // NEW paper-out starts a fresh 60 s cadence
-      paperWaitLastMs = 0;
-      paperWaitSinceMs = 0;
-    }
-    // Printer KNOWN to be connected (SELECT driven high at least once) but
-    // deselected right now (powered off / offline button): hold the job and
-    // wait - the moment poll() sees SELECT high again, printing resumes from
-    // exactly this byte. A port where SELECT never asserted (nothing wired)
-    // does NOT pause here: writeByte fails fast (~1 s) and the job drops
-    // with "нет ответа LPT" instead of silently piling up forever.
-    if (lpt.status() == LptStatus::OFFLINE && lpt.selectEverWired()) {
-      display.setPrinterStatus(LptStatus::OFFLINE);
-      return;
-    }
-    if (pwgFailed) {                     // broken raster: drop, keep serving
-      queue.dropCurrent();
-      pwgFailed = false; pwgActive = false;
-      lastPwgFed = 0;         // 2.4.11: drop latches no numerator (engineDoneBytes)
-      // say WHY the page died: pwg.lastError() is "bad sync"/"bad header"/
-      // "line too wide"/"unsupported colorspace"/"output stalled" - the serial
-      // log gets the exact reason, the OLED gets the short human text
-      // ("output stalled" = LPT dead, not a broken file).
-      String pwgErr = pwg.lastError();
+    case PrintEngine::Step::FAILED: {
+      // the job died: decoder error (bad sync/header/line too wide) or a
+      // dead port. Say WHY: pwg.lastError() is the exact reason; the OLED
+      // gets the short human text ("output stalled" = LPT dead).
+      String pwgErr = engine.isPwg() ? String(pwg.lastError()) : String("нет ответа LPT");
       logln(String("[pwg] dropped: ") + pwgErr);
       display.setError(pwgErr == "output stalled" ? "нет ответа LPT" : "битый файл");
+      lastPwgFed = 0;            // drop latches no numerator
+      engineJobId = 0;
       engState = EngineState::IDLE;
       display.setState(uiFor(engState));
-      return;
+      break;
     }
-    int n = 0;
-    // inputEof gates the drain stage (2.4.5): the byte loop below exits on
-    // a TIME-SLICE boundary (n==512) with the ring EMPTY and thousands of
-    // input bytes still queued. The 2.4.4 drain stage ran after EVERY exit
-    // and "completed" the job whenever the ring happened to be empty - the
-    // file never reached EOF, never got removed, and processQueue re-took
-    // the SAME job on the next pass: [pwg] converting -> complete pair per
-    // few bytes, forever (field log: 9115 pairs, q=1, байт=0). Only a
-    // genuine input EOF (readByte -1) may enter the drain stage now; a
-    // time-slice exit just returns (next pass keeps feeding input).
-    bool inputEof = false;
-    // 2.6.2: 4096-byte engine slice (was 512). One loop() pass now feeds
-    // the decoder 8x more input before returning; the PWG path's own
-    // pump() calls stay budget-bounded inside, and every HELD still
-    // returns immediately - the non-blocking discipline is the budget,
-    // not the slice size. The raw path keeps its per-byte budget and the
-    // pushback contract, so a busy printer still gets its slice exactly
-    // as before. Fewer loop() round trips = fewer String/log checks per
-    // byte = the print engine spends its time on the port, not on the
-    // ceremony around it (the 2.6.1 batch sink removed the per-byte LPT
-    // ceremony; this removes the per-512B loop ceremony).
-    while (n < 4096 && queue.hasData() && engState == EngineState::PRINTING) {
-      if (queue.currentJobId() != engineJobId) {
-        // hasData() just advanced the reader to the NEXT queued job (the old
-        // one is exhausted). Switch converters AT the boundary so the new
-        // job gets its own decoder/raw path - see engineSwitchJob().
-        engineSwitchJob();
-      }
-      // ---- PWG path: decode input / pump output, both bounded (2.4.3) ----
-      // feed() never blocks on the port: PCL bytes land in the decoder's
-      // ring and leave ONLY through pump() with a write budget per byte.
-      // Backpressure (HELD / needsPump) returns to loop() - web panel,
-      // mDNS, OLED and LED stay serviced while the printer chews.
-      if (pwgActive) {
-        if (pwg.needsPump()) {
-          PwgToPcl::Feed pf = pwg.pump(PWG_PUMP_BUDGET_MS);
-          if (pf == PwgToPcl::Feed::HELD) return;       // port busy: later pass
-          if (pf == PwgToPcl::Feed::FAIL) { pwgFailed = true; break; }
-          continue;                                      // ring drained: feed more
-        }
-        int b = queue.readByte();
-        if (b < 0) {
-          // input EOF: close the decoder (queues the epilogue) and drop to
-          // the drain stage BELOW the while - hasData() just closed the file
-          // so the loop would exit anyway, but the decoder still owes the
-          // port the whole remaining ring + form feed. 2.4.3 bug: the
-          // completion check used to run only when pump() needed nothing,
-          // yet the ONLY pump call site lived INSIDE while(hasData()) - on
-          // EOF nobody pumped ever again, the epilogue never left the ring
-          // and the job hung in "printing" forever (field report: q=1
-          // for 20+ minutes, web alive, no [pwg] drop line).
-          pwg.end();
-          inputEof = true;
-          break;
-        }
-        PwgToPcl::Feed f = pwg.feed((uint8_t)b);
-        if (f == PwgToPcl::Feed::FAIL) { pwgFailed = true; break; }
-        // OK / HELD: the byte was consumed either way; HELD pauses INPUT
-        // until pump() drains the ring - the engine never re-feeds it.
-        if (f == PwgToPcl::Feed::HELD) return;
-        n++;
-        continue;
-      }
-      // ---- RAW path: per-byte budget, same non-blocking discipline ----
-      int b = queue.readByte();
-      if (b < 0) break;
-      // NON-BLOCKING raw path (2.4.2): a small per-byte budget, then
-      // return to loop() - web/mDNS/OLED keep running while the printer
-      // chews on the last byte. The deferred byte goes back to the queue
-      // (pushback) and is retried on the next pass.
-      ParallelPort::WriteResult r = feedByteBudget((uint8_t)b, LPT_BYTE_BUDGET_MS);
-      if (r == ParallelPort::WriteResult::TIMEOUT) {
-        queue.pushback();              // same byte again, later pass
-        tryInitRecovery(*(uint8_t*)&b); // rate-limited INIT recovery (2.4.3)
-        return;                        // give loop() the rest of the slice
-      }
-      if (r == ParallelPort::WriteResult::DESELECTED) {
-        // SELECT fell for a solid second: printer off / offline. Wired
-        // before -> hold the job (resumes when SELECT returns); never
-        // wired -> dead port, drop with the honest reason.
-        if (lpt.selectEverWired()) {
-          display.setPrinterStatus(LptStatus::OFFLINE);
-          queue.pushback();
-          return;                      // hold; processQueue re-checks above
-        }
-        queue.dropCurrent();
-        engState = EngineState::IDLE;
-        display.setError("нет ответа LPT");
-        display.setState(uiFor(engState));
-        return;
-      }
-      printBytes++;
-      n++;
-    }
-    if (engState != EngineState::PRINTING) return;   // dropped mid-job above
-    // EOF fallback (2.4.5, pinned by the host engine-cycle test): the byte
-    // loop can exit WITHOUT readByte()==-1 ever being seen - after the last
-    // byte is consumed, the loop's own hasData() check finds available()==0,
-    // closes the reader and removes the file; the loop then exits on
-    // hasData()==false with inputEof still false. If the decoder is active,
-    // the queue is empty AND nothing is pending, the input IS exhausted -
-    // treat it as EOF (calling hasData() here is safe: with no files left
-    // it only scans an empty directory and returns false).
-    if (pwgActive && !inputEof && !queue.hasData() && !pwg.needsPump())
-      inputEof = true;
-    // ---- PWG path continuation (2.4.5): NOT at EOF - keep feeding ------
-    // The byte loop above exits either at input EOF (inputEof, drain below)
-    // or on a TIME-SLICE boundary (n==512 / a HELD return to loop()). On
-    // the slice boundary the ring may be empty while the file still has
-    // thousands of bytes: the 2.4.4 drain stage ran here anyway and
-    // "completed" the job mid-input - the file was never removed, and the
-    // next pass re-converted the SAME job forever (field log: converting
-    // -> complete pair cycling thousands of times, q=1, печать навсегда).
-    // A slice-exit just drains any backpressure and returns: the next
-    // loop() pass continues feeding input bytes.
-    if (pwgActive && !inputEof) {
-      if (pwg.needsPump()) {
-        PwgToPcl::Feed pf = pwg.pump(PWG_PUMP_BUDGET_MS);
-        if (pf == PwgToPcl::Feed::FAIL) pwgFailed = true;
-      }
-      return;                       // mid-input: never complete the job here
-    }
-    // ---- PWG drain stage (2.4.4): runs ONLY when the INPUT is exhausted ----
-    // The byte loop above exits at EOF with the decoder still owing the
-    // port its ring + the queued epilogue (form feed). pump() here - OUTSIDE
-    // while(hasData()), which already closed the file at EOF - drains it.
-    // 2.4.3 bug: the only pump() call lived inside the while(hasData())
-    // loop, so at EOF nobody ever pumped again; the epilogue never left
-    // the ring, the job never completed and the queue hung in "printing"
-    // forever (field report: q=1 for 20+ min, web alive, no [pwg] drop).
-    if (pwgActive) {   // inputEof is true here
-      PwgToPcl::Feed pf = pwg.pump(PWG_PUMP_BUDGET_MS);
-      if (pf == PwgToPcl::Feed::FAIL) {
-        pwgFailed = true;              // sink died mid-epilogue
-        return;                        // pwgFailed branch handles the drop
-      }
-      if (pf == PwgToPcl::Feed::HELD) return;   // port busy: later pass
-      if (pwg.needsPump()) return;               // more ring: keep pumping
-      // ring drained AND no pending emission: the PWG job is complete
-      queue.markJobState(engineJobId, 9);       // completed
-      pwgActive = false;
-      logln("[pwg] job complete (epilogue drained)");
-      engState = EngineState::IDLE;
-      display.setState(uiFor(engState));
-      return;
-    }
-    if (!queue.hasData() && !pwgFailed) {
-      queue.markJobState(engineJobId, 9);   // completed: last job printed
-      engState = EngineState::IDLE;
-      display.setState(uiFor(engState));
-    }
+    case PrintEngine::Step::IDLE:
+      break;
   }
-  // panel service timestamp (shared by the deferred-write path)
-  lastPanelService = millis();
 }
-
 // ---------------- HTTP helpers ----------------
 String urlDecode(String str);   // from NetService.cpp
 void httpSendCode(WiFiClient& c, int code, const char* text,
@@ -2401,6 +2242,12 @@ void setup() {
     MDNS.addService("http", "tcp", HTTP_PORT);
   }
 
+  // 2.6.19: the decoder's output sinks are installed ONCE (begin() no
+  // longer wipes them - see PwgToPcl.h): the batch sink is the engine's
+  // real port path; the per-byte sink is the fallback. The engine object
+  // reuses the queue, the decoder and the LptPort adapter below.
+  pwg.begin(engineOut_, nullptr);
+  pwg.setBatchOut(engineOutBatch_);
   lpt.onStatusChange = [](LptStatus s) {
     display.setPrinterStatus(s);
     // "ошибка принтера" (not a bare "ошибка"): in AP mode the user thought

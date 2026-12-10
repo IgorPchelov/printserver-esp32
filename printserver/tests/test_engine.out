@@ -1,0 +1,47 @@
+ok:   startJob opens a writer
+ok:   raw: engine completes
+ok:   raw: port received the job byte-exact
+ok:   raw: queue empty after the job
+ok:   raw: nothing left to take
+ok:   startJob opens a writer
+ok:   slow: engine completes
+ok:   slow printer: no byte sent twice - output == input (the 2.6.18 doubled-prefix defect)
+ok:   slow printer: the script really forced partial runs
+ok:   pwg: job finalized
+ok:   pwg: engine completes
+ok:   pwg: output byte-for-byte == reference decode
+ok:   pwg: queue empty after the job
+ok:   pwg: the form feed of the LAST page actually left the port
+ok:   startJob opens a writer
+ok:   seq: first job completes
+ok:   seq: second job completes
+ok:   seq: job 1 fully drained (decoder output == reference)
+ok:   seq: job 2 verbatim at the port, AFTER job 1 (no interleaving)
+ok:   seq: queue empty after both
+ok:   startJob opens a writer
+ok:   dead port: engine FAILS the job
+ok:   dead port: exactly deadAt bytes went out
+ok:   startJob opens a writer
+ok:   dead port: queue healthy for the next job
+ok:   dead port: next job byte-exact
+ok:   startJob opens a writer
+ok:   resident: job stayed in PSRAM
+ok:   resident: engine completes
+ok:   resident: content byte-exact from the RAM span
+ok:   resident: home released after printing
+ok:   startJob opens a writer
+ok:   abort: engine is mid-job
+ok:   abort: engine idle after abort
+ok:   abort: queue consistent after abort
+ok:   startJob opens a writer
+ok:   abort: next job completes
+ok:   abort: next job's bytes at the port tail
+ok:   startJob opens a writer
+ok:   perf: 384 KiB job completes
+ok:   perf: all bytes reached the port
+info: span reader did 3072 file reads for 393216 bytes (2.6.18 would do ~1179648)
+ok:   perf: span discipline - ~one read per 128-byte window (2.6.18: 3/byte)
+info: 3072 port calls for 393216 bytes (one per 128-byte window span)
+ok:   perf: port call count sane (no per-byte port writes)
+
+ALL ENGINE TESTS PASSED

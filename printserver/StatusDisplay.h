@@ -126,6 +126,10 @@ private:
   unsigned long recvDone = 0, recvTotal = 0;
   bool printerProblem = false;       // paper-out/error beats the percent line
   bool dirty = true;
+  // 2.6.19: the rendered CLASS of the last status (0 online/busy, 1
+  // operator-must-act, 2 no printer) - the only thing setPrinterStatus()
+  // compares; ONLINE<->BUSY flaps inside one class never set dirty.
+  uint8_t lastStatusClass_ = 2;       // UNKNOWN's class at boot
   // 2.6.18 (field report 27): the last frame actually SENT over I2C (the
   // render() key: lines + scroll offsets + icon phase + queue digit) and
   // when. Identical content is not re-sent until the forced refresh

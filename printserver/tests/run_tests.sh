@@ -26,6 +26,14 @@ g++ -std=c++17 -w -I. -Ihost_littlefs -o test_queue \
 { ./test_queue > test_queue.out 2>&1; qst=$?; \
   grep -v "littlefs/lfs.c:.*error:" test_queue.out; [ $qst -eq 0 ] || rc=1; }
 
+echo "== Print engine tests (2.6.19): engine + queue + decoder + fake port =="
+g++ -std=c++17 -w -I. -I.. -Ihost_littlefs -Ihost_syntax/stubs -o test_engine \
+    test_engine.cpp ../PrintQueue.cpp host_littlefs/glue.cpp \
+    -x c host_littlefs/littlefs/lfs.c \
+    -x c host_littlefs/littlefs/lfs_util.c -x none || rc=1
+{ ./test_engine > test_engine.out 2>&1; est=$?; \
+  grep -v "littlefs/lfs.c:.*error:" test_engine.out; [ $est -eq 0 ] || rc=1; }
+
 echo "== IPP transport body tests =="
 g++ -std=c++17 -w -I. -o test_ippbody \
     test_ippbody.cpp ../IppBody.cpp && ./test_ippbody || rc=1

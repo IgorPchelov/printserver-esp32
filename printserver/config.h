@@ -19,7 +19,7 @@
 // it, so anyone can tell which build a flashed box is running. Minor for
 // notable features, patch for small tweaks/fixes.
 #define FIRMWARE_NAME    "ESP Print Server"
-#define FIRMWARE_VERSION "2.6.18"
+#define FIRMWARE_VERSION "2.6.19"
 // 2.5.3 (field report 6 + its 2.5.2 serial log): BOTH crashes of the
 // 2.5.x line were bugs of OURS, found by disassembling the shipped ELFs.
 // The board and its PSRAM were never at fault - the "silicon-level PSRAM
@@ -561,6 +561,17 @@
                                     // ring for at most this long before
                                     // returning to loop() (2.4.4): panel
                                     // serviced between slices, port fed
+// 2.6.19: the span sizes the engine asks the queue for per step(). The
+// PWG span bounds the per-pass decode work (feed() until the ring fills);
+// the RAW span bounds one port writeBlock() run - 2 KiB shares the port
+// budget with the biggest chunk a live printer takes in one busy spell,
+// and the flash read-ahead window (128 B) serves it in ~16 VFS reads per
+// 2 KiB span instead of ~6144 per-byte available()/read() calls (the
+// 2.6.18 per-byte cost, ~28 us each, ~84 s of pure read ceremony on a
+// 3 MB PWG job).
+#define PWG_FEED_SPAN          1024  // input bytes decoded per engine step
+#define RAW_WRITE_SPAN         2048  // bytes per one RAW port writeBlock()
+#define RAW_WRITE_BUDGET_MS    60UL  // one RAW port write's time budget
 
 // ---------------------------------------------------------------- Network
 #define HTTP_PORT         80

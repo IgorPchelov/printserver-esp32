@@ -15,7 +15,9 @@ extern "C" {
 #include "littlefs/lfs.h"
 }
 
-extern lfs_t g_lfs;          // glue.cpp owns the instance + block device
+extern lfs_t g_lfs;
+// 2.6.19: VFS read counter for the engine perf test (defined by the test)
+extern size_t g_hostFileReads;          // glue.cpp owns the instance + block device
 class FSClass;
 extern FSClass LittleFS;     // glue.cpp
 
@@ -66,6 +68,7 @@ public:
   size_t read(uint8_t* buf, size_t len) {
     if (!s || !s->valid || s->isDir || !buf || !len) return 0;
     lfs_ssize_t r = lfs_file_read(&g_lfs, &s->f, buf, len);
+    if (r > 0) g_hostFileReads++;   // 2.6.19 perf counter (test_engine)
     return r > 0 ? (size_t)r : 0;
   }
   size_t write(uint8_t b) {
