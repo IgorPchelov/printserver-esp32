@@ -2729,12 +2729,20 @@ void loop() {
       // too - the pulse used to flip to the OUTPUT count on the last line
       // ("1.0 МБ из 304 КБ (356%)" in the field log).
       unsigned long done = engineDoneBytes();
-      logf("[dbg] печать: %s из %s (%u%%) | q=%d | heap=%u | ОЗУ=%s\n",
+      // 2.6.24 (field report 31, "long pauses between sheets"): the LPT
+      // state rides on the pulse. A counter that stands still while the
+      // port says "занят" is the printer's own page cycle (it is not
+      // taking bytes); one that stands still while the port says "готов"
+      // would be the box not feeding - the two cases were indistinguishable
+      // in every log so far. status() only returns the debounced value
+      // poll() refreshed this loop, so the line costs nothing.
+      logf("[dbg] печать: %s из %s (%u%%) | q=%d | heap=%u | ОЗУ=%s | lpt=%s\n",
                     fmtBytes(done).c_str(),
                     engineJobBytes ? fmtBytes((unsigned long)engineJobBytes).c_str() : "?",
                     engineJobBytes ? (unsigned)(done * 100UL / engineJobBytes) : 0U,
                     queue.pendingCount(), (unsigned)ESP.getFreeHeap(),
-                    queue.ramSpoolActive() ? "спул" : "нет");
+                    queue.ramSpoolActive() ? "спул" : "нет",
+                    lptStatusName(lpt.status()));
     }
   } else if (engState == EngineState::RECEIVING) {
     // 2 s receive pulse too (2.4.7): a Windows socket print drips over

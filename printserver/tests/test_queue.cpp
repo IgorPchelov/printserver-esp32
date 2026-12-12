@@ -1096,6 +1096,96 @@ int main() {
     free(stage);
   }
 
+  // ============ group 17: 2.6.24 - the queue removes only what exists.
+  // On the device a remove() of a missing path prints an [E] line (the
+  // Arduino FS layer opens the file first). The field logs show two of
+  // the three misses: Лог_1/Лог_2/Лог_3 (2.6.21-2.6.22) carry two lines
+  // per accepted job from startJob() (it removed the names of the job
+  // that was only STARTING), and the 2.6.14-2.6.15 logs carry one line
+  // per discarded RAM job ("задание отброшено": a staged job never had a
+  // .tmp). The third follows from the code: cancelling a plain flash job
+  // removed "<id>.okt", which only a hybrid owns. The shim counts the
+  // misses; each block also checks that a file that DOES exist is still
+  // removed.
+  {
+    lfsGlueFormat();
+    PrintQueue q; q.begin();
+    uint8_t* stage = (uint8_t*)malloc(4096);
+    q.testInstallStage(0, stage, 4096);
+    FSClass::removeMisses = 0;
+    // a) RAM jobs through the whole life: accept, finalize, print
+    for (int round = 0; round < 3; round++) {
+      CHECK(q.startJob(0), "quiet: startJob");
+      q.write(0, (const uint8_t*)"RaS2....", 8);
+      q.markFormat(0, true);
+      CHECK(q.endJob(0, false), "quiet: endJob");
+      CHECK(q.openNext(), "quiet: engine takes the job");
+      q.finishCurrent();
+    }
+    CHECK(FSClass::removeMisses == 0,
+          "quiet: accept + print of a RAM job removes nothing missing");
+    // b) a discarded RAM job (truncated / refused transfer)
+    CHECK(q.startJob(0), "quiet: startJob for the job to discard");
+    q.write(0, (const uint8_t*)"RaS2", 4);
+    CHECK(!q.endJob(0, true), "quiet: endJob(cancel) discards the job");
+    CHECK(FSClass::removeMisses == 0,
+          "quiet: a discarded RAM job removes nothing missing");
+    free(stage);
+  }
+  {
+    // c) flash-direct slots (no PSRAM stage): here the files are real
+    lfsGlueFormat();
+    PrintQueue q; q.begin();
+    FSClass::removeMisses = 0;
+    CHECK(q.startJob(0), "quiet flash: startJob");
+    q.write(0, (const uint8_t*)"PCL-1", 5);
+    CHECK(q.endJob(0, false), "quiet flash: endJob");
+    CHECK(q.startJob(0), "quiet flash: startJob for the job to discard");
+    q.write(0, (const uint8_t*)"PCL-2", 5);
+    CHECK(!q.endJob(0, true), "quiet flash: endJob(cancel) discards the job");
+    CHECK(!LittleFS.exists("/q/2.tmp"),
+          "quiet flash: the discarded job's .tmp is really removed");
+    CHECK(q.startJob(0), "quiet flash: startJob 2");
+    q.write(0, (const uint8_t*)"PCL-3", 5);
+    CHECK(q.endJob(0, false), "quiet flash: endJob 2");
+    CHECK(q.pendingCount() == 2, "quiet flash: two jobs wait");
+    CHECK(FSClass::removeMisses == 0,
+          "quiet flash: accept + finalize + discard remove nothing missing");
+    // d) Cancel-Job on a waiting plain flash job: it has an .ok, no .okt
+    CHECK(q.removeJobById(3), "quiet flash: waiting job cancelled by id");
+    CHECK(!LittleFS.exists("/q/3.ok"), "quiet flash: the cancelled .ok is really removed");
+    CHECK(q.pendingCount() == 1, "quiet flash: one job left");
+    CHECK(FSClass::removeMisses == 0,
+          "quiet flash: cancelling a plain flash job removes nothing missing");
+    CHECK(readJob(q) == "PCL-1", "quiet flash: the surviving job is intact");
+  }
+  {
+    // e) the layout "[.ok head][.okt tail]": the reader still serves it
+    // (openNext(): "hybrid: [file head][.okt tail]"), so a cancel must take
+    // BOTH files. The receive paths no longer produce it (only a staged
+    // slot opens a flash tail, and residentToFlash_() folds a tail into
+    // the one .ok), so the two files are made directly here. littlefs
+    // lists ".ok" BEFORE ".okt" of the same id: a walk that returns at
+    // the head never sees the tail and leaves it orphaned.
+    lfsGlueFormat();
+    PrintQueue q; q.begin();
+    FSClass::removeMisses = 0;
+    {
+      File h = LittleFS.open("/q/7.ok", "w");
+      h.write((const uint8_t*)"PCL-7", 5); h.close();
+      File t = LittleFS.open("/q/7.okt", "w");
+      t.write((const uint8_t*)"TAIL", 4); t.close();
+    }
+    CHECK(LittleFS.exists("/q/7.ok") && LittleFS.exists("/q/7.okt"),
+          "quiet hybrid: head and tail are both on flash");
+    CHECK(q.removeJobById(7), "quiet hybrid: cancelled by id");
+    CHECK(!LittleFS.exists("/q/7.ok"), "quiet hybrid: the head .ok is really removed");
+    CHECK(!LittleFS.exists("/q/7.okt"), "quiet hybrid: the tail .okt is really removed");
+    CHECK(FSClass::removeMisses == 0, "quiet hybrid: nothing missing was removed");
+    CHECK(!q.removeJobById(7), "quiet hybrid: the same id is gone");
+    CHECK(FSClass::removeMisses == 0, "quiet hybrid: an unknown id removes nothing");
+  }
+
   printf(failures ? "\n%d FAILURES\n" : "\nALL QUEUE TESTS PASSED\n", failures);
   return failures ? 1 : 0;
 }

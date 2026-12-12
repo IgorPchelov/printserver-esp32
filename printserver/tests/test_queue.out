@@ -269,5 +269,39 @@ ok:   resident raw: startJob
 ok:   resident raw: endJob
 ok:   resident raw: engine takes it
 ok:   resident raw: flavour stays raw
+ok:   quiet: startJob
+ok:   quiet: endJob
+ok:   quiet: engine takes the job
+ok:   quiet: startJob
+ok:   quiet: endJob
+ok:   quiet: engine takes the job
+ok:   quiet: startJob
+ok:   quiet: endJob
+ok:   quiet: engine takes the job
+ok:   quiet: accept + print of a RAM job removes nothing missing
+ok:   quiet: startJob for the job to discard
+ok:   quiet: endJob(cancel) discards the job
+ok:   quiet: a discarded RAM job removes nothing missing
+ok:   quiet flash: startJob
+ok:   quiet flash: endJob
+ok:   quiet flash: startJob for the job to discard
+ok:   quiet flash: endJob(cancel) discards the job
+ok:   quiet flash: the discarded job's .tmp is really removed
+ok:   quiet flash: startJob 2
+ok:   quiet flash: endJob 2
+ok:   quiet flash: two jobs wait
+ok:   quiet flash: accept + finalize + discard remove nothing missing
+ok:   quiet flash: waiting job cancelled by id
+ok:   quiet flash: the cancelled .ok is really removed
+ok:   quiet flash: one job left
+ok:   quiet flash: cancelling a plain flash job removes nothing missing
+ok:   quiet flash: the surviving job is intact
+ok:   quiet hybrid: head and tail are both on flash
+ok:   quiet hybrid: cancelled by id
+ok:   quiet hybrid: the head .ok is really removed
+ok:   quiet hybrid: the tail .okt is really removed
+ok:   quiet hybrid: nothing missing was removed
+ok:   quiet hybrid: the same id is gone
+ok:   quiet hybrid: an unknown id removes nothing
 
 ALL QUEUE TESTS PASSED

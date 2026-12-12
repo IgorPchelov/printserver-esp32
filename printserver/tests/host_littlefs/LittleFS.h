@@ -124,8 +124,17 @@ public:
     if (!exists && (!mode || mode[0] != 'w')) return File();  // 'r' on missing
     return lfsGlueOpenFile(full, mode);
   }
+  // 2.6.24: a miss is COUNTED. On the device FS::remove() opens the file
+  // before unlinking it and logs a miss as "[E][vfs_api.cpp] remove():
+  // <path> does not exists" - the host shim is silent, so the queue tests
+  // read this counter to prove a path removes only files that exist.
+  static int removeMisses;
   bool remove(const String& path) {
-    return lfs_remove(&g_lfs, normPath(path).c_str()) == 0;
+    if (lfs_remove(&g_lfs, normPath(path).c_str()) != 0) {
+      removeMisses++;
+      return false;
+    }
+    return true;
   }
   // 2.6.17: the guarded .tail removes probe existence first.
   bool exists(const String& path) {

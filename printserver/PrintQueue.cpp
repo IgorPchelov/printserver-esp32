@@ -373,21 +373,20 @@ bool PrintQueue::startJob(int clientId) {
   // either (endJob removes it; this is the belt for a slot restarted
   // without endJob - the same contract the PSRAM tail has above).
   if (tailFile_[clientId]) { tailFile_[clientId].close(); tailFile_[clientId] = File(); }
-  // 2.6.17: exists() first. remove() on a file that is not there makes
-  // ESP-IDF's VFS print "[E][vfs_api.cpp] remove(): ... does not exists" -
-  // harmless, but it looked alarming in every field log since 2.6.15
-  // ("странные надписи remove(): /q/1.tmp.tail", report 26).
-  // 2.6.21 (field report 29, the 2.6.20 no-print log): exists() is WORSE
-  // than the remove() it guards. The core's exists() OPENS the file, so a
-  // missing .tail/.okt prints TWO VFS error lines on EVERY accept
-  // ("[E][vfs_api.cpp] open(): /littlefs/q/1.tmp.tail does not exist" +
-  // the same for 1.okt - 16 ms of open/close in the accept path). The
-  // boot purge guarantees /q is empty of other ids; a leftover of THIS
-  // fresh id cannot exist without a crash, and a crash re-boots through
-  // the same purge. Remove unconditionally: a miss prints one line in
-  // a crash-recovery corner case, never in the accept path.
-  LittleFS.remove(jobPath(nextId, false) + String(".tail"));
-  LittleFS.remove(String(QUEUE_FILES_PREFIX) + nextId + String(".okt"));
+  // 2.6.24 (re-audit of field report 31's log): NOTHING else is removed
+  // here. Until 2.6.23 this spot called remove() for "<nextId>.tmp.tail"
+  // and "<nextId>.okt" - names of the job that is only STARTING. They
+  // never existed: spool ids only advance, and purgeAll() moves nextId
+  // past every id it removes. So both calls always missed, and on the
+  // device a miss is an error line ("[E][vfs_api.cpp] remove(): ... does
+  // not exists") - two per accepted job in the 2.6.21-2.6.22 field logs
+  // (Лог_1/Лог_2/Лог_3: "<id>.tmp.tail" and "<id>.okt").
+  // The history of that pair: 2.6.17 guarded it with exists() (the core's
+  // exists() OPENS the file and printed its own two lines), 2.6.21 made
+  // it unconditional on the theory that a miss happens only after a crash
+  // - but the normal accept WAS the miss. Leftovers of a crash are the
+  // boot purge's job (purgeAll() removes every spool file and advances
+  // nextId). Test: test_queue group 17 counts the misses.
   tailFileBytes_[clientId] = 0;
   tailFileSpilledAt_[clientId] = 0;
   // 2.6.14: LAZY stage. The slot grabs a stage NOW (only when a job is
@@ -801,7 +800,11 @@ bool PrintQueue::endJob(int clientId, bool cancel) {
     // discard: the RAM stage is dropped (a staged job never touched flash);
     // a flash-direct job removes its .tmp
     if (writers[clientId]) { writers[clientId].close(); writers[clientId] = File(); }
-    LittleFS.remove(tmp);
+    // 2.6.24: only a flash-direct slot owns a .tmp - startJob() opens it
+    // exactly when the slot got no stage. A staged job has none, so the
+    // unconditional remove() below missed and printed a VFS error line on
+    // every discarded or refused RAM job (truncated transfers included).
+    if (!stageBuf_[clientId]) LittleFS.remove(tmp);
     stageLen_[clientId] = 0;
     finalized_[clientId] = false;
     // 2.6.13: a PSRAM-tailed job releases its tail with the discard.
@@ -1305,30 +1308,39 @@ bool PrintQueue::removeJobById(uint32_t id) {
   }
   File dir = LittleFS.open(QUEUE_FILES_PREFIX);
   if (!dir || !dir.isDirectory()) return false;
+  // 2.6.24: the walk only LOOKS; the removals come after it. The reader
+  // still serves the layout "[.ok head][.okt tail]" (openNext), so a
+  // cancel has to take both files of the job - and littlefs lists them by
+  // name, ".ok" before ".okt". Returning at the ".ok" means the tail is
+  // not seen yet; removing "<id>.okt" blind instead (2.6.20-2.6.23) made
+  // every Cancel-Job of a plain flash job print a VFS error line on the
+  // miss. So: collect both names, then remove what exists.
+  String headName;      // the job's ".ok" / ".okw", if its head is on flash
+  bool hasOkt = false;  // a flash-head hybrid's tail
   File f;
   while ((f = dir.openNextFile())) {
     String n = f.name();
     f.close();
     if (!n.startsWith("/")) n = String(QUEUE_FILES_PREFIX) + n;
-    bool pwg = n.endsWith(".okw");
-    if (!pwg && !n.endsWith(".ok")) continue;
+    bool pwg = n.endsWith(".okw"), tail = n.endsWith(".okt");
+    if (!pwg && !tail && !n.endsWith(".ok")) continue;
     uint32_t fid = (uint32_t) n.substring(n.lastIndexOf('/') + 1,
-                                           n.length() - (pwg ? 4 : 3)).toInt();
-    if (fid == id) {
-      // the reader may sit on this very file with available()==0 (exhausted
-      // but not yet finished): finishCurrent() would release it anyway;
-      // removing here while the reader is still open is fine (close first)
-      if (reader && curId == id) closeReader_();
-      LittleFS.remove(n);
-      // 2.6.20: a flash-head hybrid's tail dies with it (the .okt of the
-      // SAME id; a resident hybrid was handled above by the slot flag)
-      LittleFS.remove(String(QUEUE_FILES_PREFIX) + id + String(".okt"));
-      if (pending > 0) pending--;
-      return true;
-    }
+                                           n.length() - (pwg || tail ? 4 : 3)).toInt();
+    if (fid != id) continue;
+    if (tail) hasOkt = true; else headName = n;
   }
   dir.close();
-  return false;
+  if (headName.length() == 0) return false;
+  // the reader may sit on this very file with available()==0 (exhausted
+  // but not yet finished): finishCurrent() would release it anyway;
+  // removing here while the reader is still open is fine (close first)
+  if (reader && curId == id) closeReader_();
+  LittleFS.remove(headName);
+  // 2.6.20: a flash-head hybrid's tail dies with it (the .okt of the
+  // SAME id; a resident hybrid was handled above by the slot flag)
+  if (hasOkt) LittleFS.remove(String(QUEUE_FILES_PREFIX) + id + String(".okt"));
+  if (pending > 0) pending--;
+  return true;
 }
 
 size_t PrintQueue::usedBytes() const {
