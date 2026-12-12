@@ -170,12 +170,27 @@ public:
   // state right after submitting; "unknown-job" made the notification flip
   // to failed/unresponsive while the job was actually queued. States:
   // 3 = pending (waiting in the spool), 5 = processing (engine feeds it),
-  // 9 = completed (printed; kept as history, no file behind it anymore).
+  // 9 = completed (printed; kept as history, no file behind it anymore),
+  // 7 = aborted (2.6.25: an IPP job whose data the box refused).
+  // 2.6.25 (field report 34): 7 / 9 are TERMINAL. endJob() marks every
+  // finalized job 3 and the engine 5 - which threw an IPP job the handler
+  // had already reported COMPLETED back to pending, so a poll that arrived
+  // before the engine picked the job up contradicted the Print-Job answer.
+  // markJobState() no longer lets a non-terminal state overwrite a terminal
+  // one (job ids never repeat within a boot, so the entry is that job's).
   static const uint32_t JOB_HISTORY = 8;         // remember the last N jobs
   uint8_t jobStateOf(uint32_t id) const;        // 0 = unknown
   void markJobState(uint32_t id, uint8_t state); // registry upkeep
   uint32_t historyJobId(uint32_t i) const {     // 2.6.7: Get-Jobs listing
     return i < JOB_HISTORY ? histIds[i] : 0;    // 0 = empty slot
+  }
+  // 2.6.25: true once at least one job was registered since boot - the
+  // Get-Job-Attributes fallback (IppRequest.h answerJobQuery) is allowed
+  // only for an id the box does not remember while it DOES remember jobs.
+  bool anyJobKnown() const {
+    for (uint32_t i = 0; i < JOB_HISTORY; i++)
+      if (histIds[i]) return true;
+    return false;
   }
   size_t usedBytes() const;
   // Spool PAYLOAD: the actual bytes of queued jobs (in PSRAM or flash),

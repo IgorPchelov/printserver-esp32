@@ -6,6 +6,10 @@
 #   test_ippbody - IPP transport body reader (IppBody.h): Content-Length
 #                  and chunked decode, truncation flags (the 2.4.0 fix for
 #                  Android chunked requests mis-parsed off the raw socket)
+#   test_ippreq - IPP request side (IppRequest.h, 2.6.25): message header,
+#                  job-id as a binary integer / job-uri, document kept
+#                  byte-exact, verdict table of a job-state query (the
+#                  "ошибка задания" fix of field report 34)
 #   test_scroll  - OLED ping-pong scroll trajectory (StatusDisplay.cpp linked
 #                  against the host_syntax stubs)
 #   test_web     - web panel page builders (WebPages.h): OTA /update page,
@@ -20,7 +24,7 @@ g++ -std=c++17 -w -I. -Iarduino_shim -o test_pwg test_pwg.cpp && ./test_pwg || r
 
 echo "== PrintQueue tests (real littlefs in RAM) =="
 g++ -std=c++17 -w -I. -Ihost_littlefs -o test_queue \
-    test_queue.cpp ../PrintQueue.cpp host_littlefs/glue.cpp \
+    test_queue.cpp ../PrintQueue.cpp ../IppBody.cpp host_littlefs/glue.cpp \
     -x c host_littlefs/littlefs/lfs.c \
     -x c host_littlefs/littlefs/lfs_util.c -x none || rc=1
 { ./test_queue > test_queue.out 2>&1; qst=$?; \
@@ -37,6 +41,10 @@ g++ -std=c++17 -w -I. -I.. -Ihost_littlefs -Ihost_syntax/stubs -o test_engine \
 echo "== IPP transport body tests =="
 g++ -std=c++17 -w -I. -o test_ippbody \
     test_ippbody.cpp ../IppBody.cpp && ./test_ippbody || rc=1
+
+echo "== IPP request-side tests (2.6.25) =="
+g++ -std=c++17 -w -I. -o test_ippreq \
+    test_ippreq.cpp ../IppBody.cpp && ./test_ippreq || rc=1
 
 echo "== OLED scroll trajectory tests =="
 g++ -std=c++17 -w -I. -I.. -Ihost_syntax/stubs -o test_scroll \

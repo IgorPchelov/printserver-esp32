@@ -303,5 +303,35 @@ ok:   quiet hybrid: the tail .okt is really removed
 ok:   quiet hybrid: nothing missing was removed
 ok:   quiet hybrid: the same id is gone
 ok:   quiet hybrid: an unknown id removes nothing
+ok:   2.6.25: no job is known after boot
+ok:   2.6.25: Print-Job takes a slot
+ok:   2.6.25: it is job 1, as in the field log
+ok:   2.6.25: endJob finalizes the accepted job
+ok:   2.6.25: endJob() no longer turns completed into pending
+ok:   2.6.25: the engine's processing mark cannot reopen it
+ok:   2.6.25: the job stays completed and known
+ok:   2.6.25: the poll's binary job-id resolves to job 1
+ok:   2.6.25: the poll is answered completed (9) - not not-found
+ok:   2.6.25: the engine takes job 1
+ok:   2.6.25: a staged Print-Job takes the slot
+ok:   2.6.25: the staged job is finalized (resident)
+ok:   2.6.25: a resident job keeps completed through endJob()
+ok:   2.6.25: ...and through the engine's marks
+ok:   2.6.25: the engine takes the staged job
+ok:   2.6.25: a second Print-Job takes a slot
+ok:   2.6.25: the refused job is discarded
+ok:   2.6.25: the refused job reads aborted (7)
+ok:   2.6.25: nothing turns aborted back into pending
+ok:   2.6.25: the refused job is not in the queue
+ok:   2.6.25: a waiting job for Cancel-Job
+ok:   2.6.25: it waits in the spool
+ok:   2.6.25: a waiting job reads pending (3)
+ok:   2.6.25: Cancel-Job removes it from the spool
+ok:   2.6.25: the cancelled job reads canceled (8)
+ok:   2.6.25: nothing waits after the cancel
+ok:   2.6.25: job-id 0 is no address
+ok:   2.6.25: no address -> the last accepted job answers completed
+ok:   2.6.25: an unknown id is answered completed for that id
+ok:   2.6.25: empty registry -> the honest not-found stays
 
 ALL QUEUE TESTS PASSED

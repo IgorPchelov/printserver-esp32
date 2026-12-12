@@ -10,6 +10,7 @@
 #include "../PwgToPcl.h"
 #include "../PrintEngine.h"
 #include "../config.h"
+#include "IppTestKit.h"     // 2.6.25: group 18 polls the registry with a real IPP request
 
 static int failures = 0;
 #define CHECK(cond, msg) do { \
@@ -1184,6 +1185,108 @@ int main() {
     CHECK(FSClass::removeMisses == 0, "quiet hybrid: nothing missing was removed");
     CHECK(!q.removeJobById(7), "quiet hybrid: the same id is gone");
     CHECK(FSClass::removeMisses == 0, "quiet hybrid: an unknown id removes nothing");
+  }
+
+  // ============ group 18: 2.6.25 - field report 34 ("ошибка задания").
+  // Right after Print-Job the phone asks for its job's state and its
+  // spooler showed an error although the job printed; the field log ends
+  // on "op=0x0009 -> client-error-not-found". The chain has three links,
+  // each checked here against the REAL registry and the REAL request
+  // parser (IppRequest.h):
+  //  (a) the COMPLETED handleIpp() writes when the data is accepted must
+  //      survive endJob() (which marks 3) and the engine (which marks 5) -
+  //      both used to overwrite it, so the first poll said "pending";
+  //  (b) a job whose data the box refused is ABORTED (7), never completed;
+  //  (c) the poll carries job-id as four binary bytes; read as text that
+  //      was 0, and job 0 was answered not-found.
+  {
+    lfsGlueFormat();
+    PrintQueue q; q.begin();
+    CHECK(!q.anyJobKnown(), "2.6.25: no job is known after boot");
+    // (a) flash-direct job, in the order handleIpp() runs: slot, data,
+    // answer "completed", endJob(), then the engine's marks
+    CHECK(q.startJob(0), "2.6.25: Print-Job takes a slot");
+    uint32_t id = q.jobId(0);
+    CHECK(id == 1, "2.6.25: it is job 1, as in the field log");
+    q.write(0, (const uint8_t*)"PCL-PAGE", 8);
+    q.markFormat(0, false);
+    q.markJobState(id, 9);
+    CHECK(q.endJob(0, false), "2.6.25: endJob finalizes the accepted job");
+    CHECK(q.jobStateOf(id) == 9, "2.6.25: endJob() no longer turns completed into pending");
+    q.markJobState(id, 5);
+    CHECK(q.jobStateOf(id) == 9, "2.6.25: the engine's processing mark cannot reopen it");
+    CHECK(q.jobStateOf(id) == 9 && q.anyJobKnown(), "2.6.25: the job stays completed and known");
+    // the poll of the log: Get-Job-Attributes, job-id = 1 as four bytes
+    ippkit::Parsed poll = ippkit::parse(ippkit::getJobAttrs(id));
+    ipp::JobAnswer ans = ipp::answerJobQuery(
+        poll.req, id, [&](uint32_t j) { return q.jobStateOf(j); },
+        [&]() { return q.anyJobKnown(); });
+    CHECK(poll.req.hasTarget && poll.req.target == id,
+          "2.6.25: the poll's binary job-id resolves to job 1");
+    CHECK(ans.found && ans.state == 9 && !ans.synthesized,
+          "2.6.25: the poll is answered completed (9) - not not-found");
+    CHECK(q.openNext(), "2.6.25: the engine takes job 1");
+    q.finishCurrent();
+    // (a) again for a RAM-staged job (the field box spools into PSRAM and
+    // endJob() takes the resident branch for it)
+    uint8_t* stage = (uint8_t*)malloc(4096);
+    q.testInstallStage(0, stage, 4096);
+    CHECK(q.startJob(0), "2.6.25: a staged Print-Job takes the slot");
+    uint32_t id2 = q.jobId(0);
+    q.write(0, (const uint8_t*)"RaS2PAGE", 8);
+    q.markFormat(0, true);
+    q.markJobState(id2, 9);
+    CHECK(q.endJob(0, false), "2.6.25: the staged job is finalized (resident)");
+    CHECK(q.jobStateOf(id2) == 9, "2.6.25: a resident job keeps completed through endJob()");
+    q.markJobState(id2, 5); q.markJobState(id2, 3);
+    CHECK(q.jobStateOf(id2) == 9, "2.6.25: ...and through the engine's marks");
+    CHECK(q.openNext(), "2.6.25: the engine takes the staged job");
+    q.finishCurrent();
+    free(stage);
+    // (b) a refused job (truncated transfer): handleIpp() registers 7
+    CHECK(q.startJob(1), "2.6.25: a second Print-Job takes a slot");
+    uint32_t id3 = q.jobId(1);
+    q.write(0, (const uint8_t*)"PCL-CUT", 7);
+    q.markJobState(id3, 7);
+    CHECK(!q.endJob(1, true), "2.6.25: the refused job is discarded");
+    CHECK(q.jobStateOf(id3) == 7, "2.6.25: the refused job reads aborted (7)");
+    q.markJobState(id3, 3);
+    CHECK(q.jobStateOf(id3) == 7, "2.6.25: nothing turns aborted back into pending");
+    CHECK(q.pendingCount() == 0, "2.6.25: the refused job is not in the queue");
+    // (b') Cancel-Job of a waiting job: gone from the spool, so it must not
+    // stay "pending" in the registry - it reads canceled (8)
+    CHECK(q.startJob(0), "2.6.25: a waiting job for Cancel-Job");
+    uint32_t id4 = q.jobId(0);
+    q.write(0, (const uint8_t*)"PCL-WAIT", 8);
+    CHECK(q.endJob(0, false), "2.6.25: it waits in the spool");
+    CHECK(q.jobStateOf(id4) == 3, "2.6.25: a waiting job reads pending (3)");
+    CHECK(q.removeJobById(id4), "2.6.25: Cancel-Job removes it from the spool");
+    q.markJobState(id4, 8);                     // handleIpp() after the cancel
+    q.markJobState(id4, 3);
+    CHECK(q.jobStateOf(id4) == 8, "2.6.25: the cancelled job reads canceled (8)");
+    CHECK(q.pendingCount() == 0, "2.6.25: nothing waits after the cancel");
+    // (c) a request without a usable job id (what the old parser produced
+    // for every job-id) asks about the last accepted job
+    ippkit::Parsed noaddr = ippkit::parse(ippkit::getJobAttrs(0));
+    CHECK(!noaddr.req.hasTarget, "2.6.25: job-id 0 is no address");
+    ipp::JobAnswer last = ipp::answerJobQuery(
+        noaddr.req, id2, [&](uint32_t j) { return q.jobStateOf(j); },
+        [&]() { return q.anyJobKnown(); });
+    CHECK(last.found && last.id == id2 && last.state == 9,
+          "2.6.25: no address -> the last accepted job answers completed");
+    // an id the registry never held: completed while the box knows jobs
+    ippkit::Parsed other = ippkit::parse(ippkit::getJobAttrs(500));
+    ipp::JobAnswer syn = ipp::answerJobQuery(
+        other.req, id2, [&](uint32_t j) { return q.jobStateOf(j); },
+        [&]() { return q.anyJobKnown(); });
+    CHECK(syn.found && syn.synthesized && syn.id == 500 && syn.state == 9,
+          "2.6.25: an unknown id is answered completed for that id");
+    // ...but not-found when nothing was accepted since boot
+    PrintQueue fresh; fresh.begin();
+    ipp::JobAnswer none = ipp::answerJobQuery(
+        other.req, 0, [&](uint32_t j) { return fresh.jobStateOf(j); },
+        [&]() { return fresh.anyJobKnown(); });
+    CHECK(!none.found, "2.6.25: empty registry -> the honest not-found stays");
   }
 
   printf(failures ? "\n%d FAILURES\n" : "\nALL QUEUE TESTS PASSED\n", failures);

@@ -48,6 +48,7 @@
 #include "PrintEngine.h"   // 2.6.19: the engine loop as a host-tested module
 #include "WebPages.h"
 #include "IppBody.h"
+#include "IppRequest.h"    // 2.6.25: request-side IPP parse (host-tested)
 #include "LogRing.h"
 #include "BootLedger.h"
 #include "BootGate.h"
@@ -1270,6 +1271,12 @@ static uint32_t ippOpenSince = 0;
 // already hanging (client died between the two calls), the stale spool
 // is dropped first (removeJobById, below).
 static uint32_t ippLastCreatedId = 0;
+// 2.6.25 (field report 34): the job the box ACCEPTED last, whichever
+// operation brought it in (Print-Job, Send-Document, Create-Job). A job-state
+// request that names no usable job asks about this one. ippLastCreatedId is
+// NOT enough for that: only Create-Job sets it, and the phone's jobs arrive
+// as Print-Job - the poll fell to job 0 and answered not-found.
+static uint32_t ippLastJobId = 0;
 
 // status code -> short serial text so every IPP answer line says its verdict
 const char* ippStatusText(uint16_t st) {
@@ -1370,9 +1377,11 @@ void handleIpp(WiFiClient c) {
     }
   }
   // Line-capped like handleHttp: see the comment there.
+  int hdrLines = 0;   // 2.6.25: header lines seen before the blank line (log only)
   for (int lines = 0; c.connected() && lines < 40; lines++) {
     String h = c.readStringUntil('\r'); c.readStringUntil('\n');
     if (h.length() == 0) break;
+    hdrLines++;
     h.toLowerCase();
     if (h.startsWith("content-length:")) contentLength = h.substring(15).toInt();
     else if (h.startsWith("transfer-encoding:") && h.indexOf("chunked") >= 0) chunked = true;
@@ -1387,7 +1396,13 @@ void handleIpp(WiFiClient c) {
     // poll answered successful-ok). The 400 ANSWER stays (honest HTTP,
     // and a dropped socket is indistinguishable from a dead box) but
     // the log line no longer reads like a refusal of a REAL job.
-    logln("[ipp] keepalive-POST без фрейминга (телефон перешлёт на новом сокете) - 400");
+    // 2.6.25: the line says how many header lines preceded the blank
+    // one. 0 = the request line came alone; 1 or more = real headers
+    // without Content-Length / chunked. The field log of report 34
+    // shows one such POST between every Print-Job and the job-state
+    // polls, and its shape was never visible in the log.
+    logf("[ipp] keepalive-POST без фрейминга (заголовков: %d, телефон перешлёт на новом сокете) - 400\n",
+         hdrLines);
     // answer, do not just drop the socket: a silently dropped connection is
     // indistinguishable from a dead box and the client retries forever
     c.printf("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -1410,19 +1425,19 @@ void handleIpp(WiFiClient c) {
   // A stalled client is still bounded (30 s), a dead one is caught by
   // connected() immediately.
   ipp::BodyStream bs(src, framing, contentLength, 30000);
-  size_t hdrGot = 0;
-  uint8_t hdr[8];
-  while (hdrGot < 8) {
-    int r = bs.read(hdr + hdrGot, 8 - hdrGot);
-    if (r > 0) { hdrGot += (size_t)r; continue; }
-    if (r == 0 && c.connected()) { continue; }     // wait state (pump ran)
+  // 2.6.25: the header and the attribute groups are parsed by IppRequest.h
+  // (pure C++ over BodyStream, covered by tests/test_ippreq.cpp). Until
+  // 2.6.24 the walk lived here and read job-id with String::toInt() - see
+  // the header for why that cost the phone its job state.
+  ipp::Request req;
+  if (!ipp::readHeader(bs, req)) {
     logln("[ipp] refused: IPP header never arrived - 400");
     c.printf("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     c.stop();
     return;
   }
-  uint16_t opId = (hdr[2] << 8) | hdr[3];
-  uint32_t reqId = ((uint32_t)hdr[4] << 24) | ((uint32_t)hdr[5] << 16) | ((uint32_t)hdr[6] << 8) | hdr[7];
+  uint16_t opId = req.opId;
+  uint32_t reqId = req.reqId;
 
   bool createJob = (opId == 0x0005);  // Create-Job
   bool sendDoc   = (opId == 0x0006);  // Send-Document
@@ -1456,6 +1471,11 @@ void handleIpp(WiFiClient c) {
   if (createJob && slot >= 0) {
     ippOpenSlot = slot; ippOpenJobId = queue.jobId(slot); ippOpenSince = millis();
     ippLastCreatedId = ippOpenJobId;
+    ippLastJobId = ippOpenJobId;     // 2.6.25: accepted - see the static's comment
+    // 2.6.25: the job exists from this moment (its document follows in
+    // Send-Document). Register it pending, as the answer says: a poll that
+    // lands between the two requests must not take it for an unknown id.
+    queue.markJobState(ippOpenJobId, 3);
   }
   if (printJob && slot < 0)
     logln("[ipp] Print-Job refused: no slot free or flash full");
@@ -1477,65 +1497,20 @@ void handleIpp(WiFiClient c) {
 
   // ---- walk attribute groups to find end-of-attributes (0x03) ----
   // While walking, remember the requested document-format so we know whether
-  // the incoming document is PWG raster (Android) or raw PCL (desktops).
-  String docFormat = "application/octet-stream";
-  uint32_t reqJobId = 0;      // Send-Document/Cancel/Get-Job-Attributes target
-  bool inOpGroup = true;   // first group after header is operation-attributes
+  // the incoming document is PWG raster (Android) or raw PCL (desktops),
+  // and the job a job-targeted request (Send-Document / Cancel-Job /
+  // Get-Job-Attributes / Get-Jobs) names.
+  // 2.6.25 (field report 34): the walk itself is ipp::readAttributes() in
+  // IppRequest.h. The inline version read job-id with String::toInt() -
+  // job-id is an IPP integer (four binary bytes), so the result was always
+  // 0 and a phone addressing its job by job-id was told not-found.
   {
-    // bounded by the transport: BodyStream ends at the body end; a peer
-    // that stalls mid-attributes is cut off by its idle timeout (10 s)
-    while (true) {
-      uint8_t tb;
-      int r = bs.read(&tb, 1);
-      if (r < 0) break;
-      int tag = tb;
-      if (tag == 0x03) break;                       // end of attributes
-      if (tag >= 0x01 && tag <= 0x05) { inOpGroup = (tag == 0x01); continue; }
-      if (tag < 0x10) break;                        // out of spec; bail to data
-      // value-tag: read name-len, name, value-len, value
-      auto readU16 = [&]() -> uint16_t {
-        uint8_t b2[2];
-        if (bs.read(b2, 2) != 2) return 0xFFFF;
-        return (uint16_t)((b2[0] << 8) | b2[1]);
-      };
-      uint16_t nlen = readU16();
-      String name;
-      if (nlen != 0 && nlen != 0xFFFF) {
-        for (uint16_t i = 0; i < nlen; i++) {
-          uint8_t ch;
-          if (bs.read(&ch, 1) != 1) { nlen = 0xFFFF; break; }
-          name += (char)ch;
-        }
-      }
-      uint16_t vlen = readU16();
-      String val;
-      if (vlen != 0xFFFF) {
-        for (uint16_t i = 0; i < vlen; i++) {
-          uint8_t ch;
-          if (bs.read(&ch, 1) != 1) { vlen = 0xFFFF; break; }
-          val += (char)ch;
-        }
-        if (inOpGroup && name == "document-format") docFormat = val;
-        if (inOpGroup && name == "job-id") reqJobId = (uint32_t)val.toInt();
-        // 2.6.2 (field report 11, log 8): Android's wprint MONITORS and
-        // CANCELS by job-uri (the phone carries the URI from our Print-Job
-        // answer), not by job-id; the request carries e.g.
-        // job-uri = "ipp://192.168.1.45:631/lp/job/2" and NO job-id at all.
-        // The old parser only read job-id, so Get-Job-Attributes for an
-        // unknown id fell to the empty answer and Cancel-Job fell to the
-        // "job unknown" 0x0404 - the phone's "отмена задания" window then
-        // never closed. Parse the trailing number of job-uri as the id.
-        if (inOpGroup && name == "job-uri") {
-          int slash = val.lastIndexOf('/');
-          if (slash >= 0) {
-            uint32_t u = (uint32_t) val.substring(slash + 1).toInt();
-            if (u) reqJobId = u;
-          }
-        }
-      }
-      if (nlen == 0xFFFF || vlen == 0xFFFF) break;
-    }
+    int walk = ipp::readAttributes(bs, req);
+    if (walk < 0) logln("[ipp] тело запроса оборвано внутри атрибутов - отвечаю по прочитанному");
   }
+  String docFormat = req.hasDocFormat ? String(req.docFormat)
+                                      : String("application/octet-stream");
+  uint32_t reqJobId = req.hasTarget ? req.target : 0;   // Cancel-Job target
 
   bool isPwg = docFormat == "image/pwg-raster";
 
@@ -1560,7 +1535,9 @@ void handleIpp(WiFiClient c) {
     pdfRefused = true;
     logln(String("[ipp] document-format ") + docFormat + " отклонён (нет декодера PDF) - телефон перерендерит в PWG-растр");
     if (slot >= 0) {
+      uint32_t jid = queue.jobId(slot);
       queue.endJob(slot, true);          // discard the never-filled stage
+      if (jid) queue.markJobState(jid, 7);   // 2.6.25: refused job reads aborted (7)
       rawActive[slot] = false;
       if (opId == 0x0006) { ippOpenSlot = -1; ippOpenJobId = 0; }
       if (engState == EngineState::RECEIVING) {
@@ -1615,6 +1592,24 @@ void handleIpp(WiFiClient c) {
   // ("\r\n\r\n") and the 2 version bytes.
   const size_t ippBodyStart = ippResp.indexOf("\r\n\r\n") + 4;
   const size_t statusOff = ippBodyStart + 2;
+  // 2.6.25: send the answer with an explicit Content-Length. The IPP body
+  // is binary (it holds NUL bytes), so until now the response was delimited
+  // by the closing connection only - legal HTTP, but a client that reads
+  // the body by Content-Length (or one that sees the socket linger) had to
+  // fall back to end-of-file to know the answer was complete. The header
+  // block ends at ippBodyStart - 2 (its last CRLF); the length is inserted
+  // there and the body follows unchanged.
+  auto sendIpp = [&]() {
+    c.print(ippResp.substring(0, ippBodyStart - 2));
+    c.printf("Content-Length: %u\r\n\r\n",
+             (unsigned)(ippResp.length() - ippBodyStart));
+    c.print(ippResp.substring(ippBodyStart));
+  };
+  // job-uri of a spool id - the address Android's wprint monitors and
+  // cancels by (2.6.2); every job group of an answer carries it
+  auto jobUri = [&](uint32_t id) {
+    return "ipp://" + net.ip() + ":" + String(IPP_PORT) + "/lp/job/" + String(id);
+  };
   ippResp += (char)0x01;                          // operation attributes tag
   attrStr(0x47, "attributes-charset", "utf-8");
   attrStr(0x48, "attributes-natural-language", "en-us");
@@ -1747,19 +1742,49 @@ void handleIpp(WiFiClient c) {
       // 2.4.1: answer from the job-state registry (PrintQueue). Android
       // polls these right after Print-Job - an "unknown-job" answer made
       // its notification flip to failed while the job sat in the spool.
-      // Known ids get their live state (3 pending / 5 processing /
-      // 9 completed); truly unknown ids keep the honest not-found status.
-      uint32_t wanted = reqJobId ? reqJobId : ippLastCreatedId;
-      uint8_t st = queue.jobStateOf(wanted);
-      // 2.6.2 (field report 11, log 8): the phone polls Get-Jobs (0x000A)
-      // by the job-uri from OUR Print-Job answer. With job-uri now parsed
-      // the id resolves; before, the request had no job-id, wanted fell to
-      // ippLastCreatedId=0, jobStateOf(0)=0 and the answer was EMPTY - a
-      // legal-but-empty Get-Jobs read by Android as "job vanished from the
-      // queue" -> "Ошибка печати" + the endless "печать задания" window.
-      // A known id now gets its live state even on the 0x000A path.
-      if (!st && (opId == 0x000A) && wanted) st = 3;   // never-printed job:
-      // still in the spool, not lost - report pending until the engine marks it
+      //
+      // 2.6.25 (field report 34: the phone's spooler shows "ошибка задания"
+      // after EVERY print, although the job prints). The field log of
+      // 2.6.24 reads Print-Job -> successful-ok, Get-Jobs -> successful-ok,
+      // Get-Job-Attributes -> client-error-not-found, and ends there: the
+      // spooler takes 0x0404 for "the job is gone" and fails the job. The
+      // id resolution moved to ipp::answerJobQuery() (IppRequest.h, host
+      // tested); it closes the three ways that request could miss:
+      //  - job-id is an IPP integer (four binary bytes) and was read as
+      //    text, i.e. as 0;
+      //  - with no usable id the old code fell back to ippLastCreatedId,
+      //    which only Create-Job sets - a Print-Job job had none to fall
+      //    back to;
+      //  - an id the registry does not hold answered not-found. Since the
+      //    Print-Job answer already reports the job COMPLETED (2.6.3, on
+      //    the user's request), a later poll must not contradict it: while
+      //    the box remembers any job this boot, a forgotten id is answered
+      //    as completed. With an empty registry (nothing accepted since
+      //    boot) the honest not-found stays - a job lost to a reboot was
+      //    not printed.
+      ipp::JobAnswer ans = ipp::answerJobQuery(
+          req, ippLastJobId,
+          [](uint32_t id) { return queue.jobStateOf(id); },
+          []() { return queue.anyJobKnown(); });
+      // one line per poll: which job was asked for, how it was addressed
+      // and what the box answered - the field log never showed the id
+      // behind the not-found verdicts.
+      logf("[ipp] запрос состояния: job %u (%s) -> %s\n",
+           (unsigned)(ans.found ? ans.id : (req.hasTarget ? req.target : 0)),
+           req.hasTarget ? (req.targetFromUri ? "по job-uri" : "по job-id")
+                         : (ippLastJobId ? "без адреса - последнее задание"
+                                         : "без адреса, заданий не было"),
+           ans.found ? (ans.synthesized ? "неизвестный id - отвечаю completed (9)"
+                                        : (opId == 0x000A ? "список заданий реестра"
+                                                          : "состояние из реестра"))
+                     : "not-found (0x0404)");
+      // job-state-reasons of a registry state: the IPP keyword "none" for
+      // every live state; a job the box refused (7, see the spool loop) and
+      // one the phone cancelled (8, Cancel-Job below) are reported with the
+      // RFC 8011 reason that matches them.
+      auto stateReasons = [](uint8_t s) -> const char* {
+        return s == 7 ? "job-aborted-by-system" : s == 8 ? "job-canceled-by-user" : "none";
+      };
       if (opId == 0x000A) {
         // 2.6.7 (field report 16, the OLD phone's spooler never closes):
         // Get-Jobs without a resolvable job-uri (the phone's monitor
@@ -1771,41 +1796,55 @@ void handleIpp(WiFiClient c) {
         // last JOB_HISTORY jobs with their states - answer with ALL of
         // them; a monitor that matched its job by uri/id finds it with
         // job-state=9 and closes the window; a client that asked for
-        // not-completed jobs sees the honest per-job states. The
-        // 0x0009 path (single Get-Job-Attributes) is unchanged: an
-        // unknown id there must answer not-found (0x0404), not a list.
+        // not-completed jobs sees the honest per-job states.
+        bool listed = false;                    // is the requested job among them?
         for (uint32_t i = 0; i < PrintQueue::JOB_HISTORY; i++) {
           uint32_t id = queue.historyJobId(i);
           if (!id) continue;
           uint8_t s = queue.jobStateOf(id);
+          if (id == ans.id) listed = true;
           ippResp += (char)0x02;                   // job attributes tag
           attrInt(0x21, "job-id", id);             // integer
-          attrInt(0x23, "job-state", s);           // enum: 3/5/9
-          attrStr(0x44, "job-state-reasons", "none");
-          attrStr(0x42, "job-uri",
-                  ("ipp://" + net.ip() + ":" + String(IPP_PORT) + "/lp/job/" + String(id)).c_str());
+          attrInt(0x23, "job-state", s);           // enum: 3/5/7/8/9
+          attrStr(0x44, "job-state-reasons", stateReasons(s));
+          attrStr(0x42, "job-uri", jobUri(id).c_str());
         }
-      } else if (st) {
+        // 2.6.25: a job the request names that is no longer in the list
+        // gets the same answer the 0x0009 path gives - completed - instead
+        // of "vanished from the queue".
+        if (ans.synthesized && !listed) {
+          ippResp += (char)0x02;                   // job attributes tag
+          attrInt(0x21, "job-id", ans.id);         // integer
+          attrInt(0x23, "job-state", ans.state);   // enum: 9 completed
+          attrStr(0x44, "job-state-reasons", "none");
+          attrStr(0x42, "job-uri", jobUri(ans.id).c_str());
+        }
+        // Get-Jobs with no registry entries at all: empty answer stays legal
+      } else if (ans.found) {
         ippResp += (char)0x02;                     // job attributes tag
-        attrInt(0x21, "job-id", wanted);           // integer
-        attrInt(0x23, "job-state", st);            // enum: 3/5/9 (see registry)
-        attrStr(0x44, "job-state-reasons", "none");
-        attrStr(0x42, "job-uri",
-                ("ipp://" + net.ip() + ":" + String(IPP_PORT) + "/lp/job/" + String(wanted)).c_str());
-      } else if (opId == 0x0009) {
-        // job genuinely unknown (never seen this boot): not-found
+        attrInt(0x21, "job-id", ans.id);           // integer
+        attrInt(0x23, "job-state", ans.state);     // enum: 3/5/7/8/9 (see registry)
+        attrStr(0x44, "job-state-reasons", stateReasons(ans.state));
+        attrStr(0x42, "job-uri", jobUri(ans.id).c_str());
+      } else {
+        // registry empty and nothing to fall back to: job unknown - not-found
         ippResp = ippResp.substring(0, statusOff) + (char)0x04 + (char)0x04 +
                   ippResp.substring(statusOff + 2);
         ippResp += (char)0x02;                     // job attributes tag
       }
-      // Get-Jobs with no registry entries at all: empty answer stays legal
     } else if (opId == 0x0008) {                   // Cancel-Job
       // cancel the pending job if it is still waiting in the spool; a job
       // mid-print cannot be stopped mid-page (no pause/resume on LPT)
       uint32_t target = reqJobId ? reqJobId : ippLastCreatedId;
       bool cancelled = queue.removeJobById(target);
-      if (cancelled) logf("[ipp] Cancel-Job: removed job %u from the spool\n",
-                                    (unsigned)target);
+      if (cancelled) {
+        // 2.6.25: the job is gone from the spool - the registry must not
+        // keep listing it as pending (3) forever. It reads canceled (8)
+        // from now on; a job already reported completed stays completed.
+        queue.markJobState(target, 8);
+        logf("[ipp] Cancel-Job: removed job %u from the spool\n",
+             (unsigned)target);
+      }
       // 2.6.2 (field report 11, log 8): a job that already COMPLETED (or
       // was removed after printing) is gone from the spool, and the old
       // path answered 0x0404 not-found - Android's "отмена задания" window
@@ -1973,7 +2012,7 @@ void handleIpp(WiFiClient c) {
           ippResp = ippResp.substring(0, statusOff) + (char)(deny >> 8) + (char)(deny & 255) +
                     ippResp.substring(statusOff + 2);
         }
-        c.print(ippResp);               // verdict to the client NOW
+        sendIpp();                     // verdict to the client NOW
         // 2.6.6 (field report 15): transfer TIME and RATE in the verdict
         // line - the previous field logs had to be reconstructed from the
         // core's millisecond stamps; now every Print-Job verdict says how
@@ -1997,7 +2036,21 @@ void handleIpp(WiFiClient c) {
         // follow-up Get-Job-Attributes/Get-Jobs poll must agree with it
         // (a poll hitting 3 here would re-open the spooler window wprint
         // just closed on our own answer).
-        if (!truncated && !ramOver && !full) queue.markJobState(jid, 9);
+        // 2.6.25 (field report 34): until now this mark was the FIRST of
+        // three - endJob() below re-marked the job 3 (pending) and the
+        // engine 5 (processing), so the very next poll said "pending" for
+        // a job the Print-Job answer had called completed. 7 and 9 are now
+        // terminal in PrintQueue::markJobState(); the later marks bounce.
+        // A job the box REFUSED (truncated body, spool full, RAM spool
+        // over) is registered as 7 (aborted) instead: its Print-Job answer
+        // was an error status, and a poll must not call that job printed.
+        if (!truncated && !ramOver && !full) {
+          queue.markJobState(jid, 9);
+          ippLastJobId = jid;          // accepted - see the static's comment
+        } else if (jid) {
+          queue.markJobState(jid, 7);
+          if (!ippLastJobId) ippLastJobId = jid;   // the only job this boot
+        }
         stored = queue.endJob(slot, truncated || full || ramOver);
         rawActive[slot] = false;
         if (opId == 0x0006) { ippOpenSlot = -1; ippOpenJobId = 0; }
@@ -2049,7 +2102,7 @@ void handleIpp(WiFiClient c) {
       uint8_t sink[1024];
       while ((bs.read(sink, sizeof(sink))) > 0) { /* discard */ }
     }
-    if (!answered) c.print(ippResp);    // 2.6.3: answered already inside the spool loop
+    if (!answered) sendIpp();            // 2.6.3: answered already inside the spool loop
   } else {
     // unsupported operation (e.g. CUPS Get-Notifications): respond with
     // client-error-operation-not-supported (0x040C) and a VALID attribute
@@ -2059,7 +2112,7 @@ void handleIpp(WiFiClient c) {
     ippResp = ippResp.substring(0, statusOff) + (char)0x04 + (char)0x0C +
               ippResp.substring(statusOff + 2);
     ippResp += (char)0x03;                         // end-of-attributes
-    c.print(ippResp);
+    sendIpp();
   }
   logf("[ipp] op=0x%04X -> %s\n", (unsigned)opId,
                 ippStatusText((uint16_t)((unsigned char)ippResp[statusOff] << 8 |
@@ -2694,6 +2747,9 @@ void loop() {
   if (ippOpenSlot >= 0 && millis() - ippOpenSince > 30000) {
     logln("[ipp] Create-Job pairing timed out - dropping half-open spool");
     queue.endJob(ippOpenSlot, true);
+    // 2.6.25: the job was accepted (Create-Job said pending) but never got
+    // its document - it must not stay "pending" forever in the registry
+    queue.markJobState(ippOpenJobId, 7);
     rawActive[ippOpenSlot] = false;
     ippOpenSlot = -1; ippOpenJobId = 0;
     if (engState == EngineState::RECEIVING) {

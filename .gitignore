@@ -7,3 +7,4 @@ printserver/tests/test_queue
 printserver/tests/test_scroll
 printserver/tests/test_web
 printserver/tests/test_ippbody
+printserver/tests/test_ippreq

@@ -949,10 +949,23 @@ bool PrintQueue::endJob(int clientId, bool cancel) {
 
 
 // ---- job-state registry (Get-Job-Attributes; see PrintQueue.h) ----
+// 2.6.25 (field report 34): a TERMINAL state (7 aborted / 9 completed) is
+// final. handleIpp() marks an accepted IPP job 9 when its data is in the
+// spool ("the job is done" from the client's point of view, 2.6.3); the
+// endJob() calls below used to overwrite it with 3 and the engine with 5,
+// so the next poll said "pending" for a job the phone had been told was
+// complete. Job ids never repeat within a boot, so an entry that reads 7
+// or 9 belongs to a job that is over for good.
+static inline bool jobStateTerminal(uint8_t st) { return st == 7 || st == 8 || st == 9; }
+
 void PrintQueue::markJobState(uint32_t id, uint8_t state) {
   if (!id) return;
   for (uint32_t i = 0; i < JOB_HISTORY; i++)
-    if (histIds[i] == id) { histStates[i] = state; return; }   // update in place
+    if (histIds[i] == id) {
+      if (jobStateTerminal(histStates[i]) && !jobStateTerminal(state)) return;   // over
+      histStates[i] = state;                                                    // update in place
+      return;
+    }
   histIds[histNext] = id;          // new entry, oldest slot replaced
   histStates[histNext] = state;
   histNext = (histNext + 1) % JOB_HISTORY;
